@@ -46,3 +46,8 @@ extraction_databases/
 *.sqlite3
 extraction_cache_live.db
 database.db
+
+# Google OAuth client secret (do not track credentials)
+client_secret*.json
+config/client_secret.json
+.env
