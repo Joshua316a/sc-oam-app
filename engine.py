@@ -260,6 +260,13 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
         env_vars["POSTGRES_PASSWORD"] = "changed_at_deployment"
         env_vars["DATABASE_URL"] = "postgresql+psycopg2://oam_user:changed_at_deployment@db:5432/sc_oam_prod"
 
+    # OAuth credentials for Google authentication
+    # These come from environment variables set by the host (e.g., via .env file)
+    # and are passed through to Docker Compose. Never hardcode secrets here.
+    for env_var in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"):
+        if env_var in os.environ:
+            env_vars[env_var] = os.environ[env_var]
+
     # Build the up command
     cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "up", "--build", "--remove-orphans", "--detach"]
 
