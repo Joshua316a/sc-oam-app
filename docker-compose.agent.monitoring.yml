@@ -1,0 +1,51 @@
+# ─── Agent: Monitoring Agent ──────────────────────────────────────────────
+# Agent type: monitoring
+# Role: monitor
+# Description: Example monitoring agent demonstrating OAM autodiscovery.
+# Registers with Core backend on startup and sends periodic heartbeats.
+#
+# Usage:
+#   ./run.sh dev monitoring      # Development
+#   ./run.sh qa  monitoring      # QA testing
+# ============================================================================
+
+services:
+  monitoring-agent:
+    build:
+      context: ..
+      dockerfile: Dockerfile.agent
+    # Fallback to python image if no agent Dockerfile exists
+    # image: python:3.11-slim
+
+    entrypoint: /app/agent_entrypoint.sh
+    command: ""
+
+    environment:
+      - OAM_AGENT=monitoring
+      - OAM_ROLE=monitor
+      - DEPLOY_ENV=${DEPLOY_ENV:-dev}
+      - OAM_AGENT_HOST=monitoring-agent
+      - OAM_AGENT_PORT=8000
+      - OAM_CORE_BACKEND_URL=http://backend:${SERVICE_BASE_PORT:-8000}/api
+      - OAM_HEARTBEAT_INTERVAL=30
+      - PYTHONUNBUFFERED=1
+
+    volumes:
+      - ./agents/monitoring:/app:ro
+
+    ports:
+      - "${MONITORING_PORT:-18000}:8000"
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    networks:
+      - oam-net
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s

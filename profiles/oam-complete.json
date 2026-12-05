@@ -1,0 +1,31 @@
+{
+    "general": {
+        "identify_components": ["core", "game-agent"],
+        "platform": "qa",
+        "description": "Complete OAM platform - Core + Game Agent combined"
+    },
+    "components": [
+        {
+            "id": "core",
+            "active": true,
+            "settings": {
+                "environment": "qa",
+                "agent": "core",
+                "base_port": 8000,
+                "frontend_port": 3000,
+                "game_data": ""
+            }
+        },
+        {
+            "id": "game-agent",
+            "active": true,
+            "settings": {
+                "environment": "qa",
+                "agent": "gameagnt",
+                "base_port": 8000,
+                "frontend_port": 3000,
+                "game_data": "/Users/colin/Downloads/GameData"
+            }
+        }
+    ]
+}

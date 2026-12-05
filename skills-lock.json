@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "skills": {
+    "codebase-design": {
+      "source": "mattpocock/skills",
+      "commit": "6f7f7831a625f040a8e06a0e7954826b87ce775a",
+      "sourceType": "github",
+      "skillPath": "skills/engineering/codebase-design/SKILL.md",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8"
+    },
+    "cross-document-auditor": {
+      "source": "lennonli/cross-document-auditor",
+      "commit": "0070dd2ffb58ddec1cc7e513016c66f98b64467a",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "8409ff588f6f7eba03766842ca13db42c7dedeb4ddde94f0f081e6d2d77ab9b8"
+    }
+  }
+}

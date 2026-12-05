@@ -1,0 +1,87 @@
+# ─── Agent: Game Extraction Agent ──────────────────────────────────────────
+# Agent type: gameagnt
+# Role: Extraction pipeline runner
+# Description: Remote agent PC with game client installed
+# Responsibilities: Monitor game environments, run extraction pipeline
+#                 with 1-hour cooldown after updates
+#                 Package user configuration + game logs
+#
+# NOTE: The Game Agent container IS the extraction agent — there is no
+# separate "extraction agent" service. The extraction pipeline engine runs
+# inside this same container as part of the Game Agent.
+#
+# This compose file is INDEPENDENT of the Core compose stack. It defines its
+# own network and is launched as a separate docker compose project.
+# Core and Game Agent communicate via UDP broadcast (port 37020) or via
+# OAM_CORE_BACKEND_URL environment variable.
+
+services:
+  game-agent:
+    # Environment file for variable substitution
+    env_file: .env
+    # Build from local Dockerfile.agent
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    
+    # Agent-specific environment variables
+    environment:
+      OAM_AGENT: gameagnt
+      OAM_ROLE: extraction
+      OAM_AGENT_ID: ${OAM_AGENT_ID:-}
+      OAM_AUTO_EXTRACT: ${OAM_AUTO_EXTRACT:-false}
+      DEPLOY_ENV: ${DEPLOY_ENV:-dev}
+      PYTHONUNBUFFERED: "1"
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://oam_user:password@db:5432/sc_oam_qa}
+      PIPELINE_COOLDOWN: "3600"
+      GAME_ENV: "production"
+      # GAME_ROOT_PATH is the path INSIDE the container where the agent looks for SC data
+      GAME_ROOT_PATH: "/game/data"
+    
+    # Run the Game Agent directly - override Dockerfile ENTRYPOINT
+    entrypoint: []
+    command: ["python", "/app/agents/game_agent/game_agent.py"]
+    
+    # Source code mount for pipeline updates
+    volumes:
+      - ./:/app:ro  # ← Host source code, read-only (game_agent.py, core_lib, etc.)
+      # Game data mount - uses GAME_DATA_HOST_PATH from host (set by run.sh --game-data)
+      - type: bind
+        source: ${GAME_DATA_HOST_PATH:-./game_data}
+        target: /game/data
+      # Local log storage - mount host logs dir so agent logs are visible on host
+      - type: bind
+        source: ${HOME}/.config/sc-oam-app/logs
+        target: /root/.config/sc-oam-app/logs
+      # Stable machine-id for deterministic agent GUID (UUID5 derived from host)
+      # Mount host's machine-id so agent_id is stable across container rebuilds
+      - type: bind
+        source: /etc/machine-id
+        target: /etc/machine-id
+        read_only: true
+    
+    # Not exposed to host unless needed for API triggers
+    ports: []
+    
+    # Game Agent network - independent oam-net for this project
+    networks:
+      - oam-net
+    
+    # Restart on failure (OOM, transient errors)
+    restart: unless-stopped
+    
+    # Memory limit for large p4k extraction (1.38M+ entries)
+    mem_limit: 8g
+    memswap_limit: 8g
+    
+    # Game Agent health check — verify the Python agent process (PID 1) is alive
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+networks:
+  oam-net:
+    name: oam-shared
+    external: true

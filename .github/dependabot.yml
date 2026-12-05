@@ -1,0 +1,46 @@
+# dependabot.yml file to disable automated dependency updates
+version: 2
+updates:
+  # ❌ Disable all dependabot updates
+  # ✅ To re-enable, set `enable: true` or remove this file
+  enable: false
+  # Check for updates
+  directory:
+    # ✅ Location of dependency files
+    directory: "/"
+  # ✅ Groups updates
+  open-pull-requests-limit: 10
+  # ✅ Allow up to 10 concurrent updates
+  # ✅ Commit dependabot updates
+  commit-message:
+    # ✅ Format for commit messages
+    prefix: "chore(deps):"
+    # ✅ Allow you to enter a custom prefix
+    # separator: " "
+    # ✅ Flag to denote updates originating from Dependabot
+    #   dependabot v2 schemas also support `change` and `review` kinds
+    #   kind: ""
+  # ✅ Schedule and branch creation
+  # ✅ Use the default schedule
+  #   open-time:
+  #     # ✅ The time of day when the PR should be opened
+  #     #   hour: 08
+  #     #   minute: 30
+  #   # ✅ The day of the week when the PR should be opened
+  #     #   day-of-week: "Monday"
+  #   # ✅ The date of the month when the PR should be opened
+  #     #   date: "1"
+  #   # ✅ The time zone for the schedule
+  #   #   time-zone: "UTC"
+  # ✅ Enable dependency updates for the repository
+  #   allow:
+  #     # ✅ Enable dependency updates for all directories
+  #     #   - directory: "/"
+  #   # ✅ Ignore alkaloid security updates
+  #   #   - dependency-type: "security"
+  #   # ✅ Ignore dependency updates for specific package managers
+  #   #   - package-ecosystem: "npm"
+  #   #   - directory: "/"
+  #   # ✅ Enable version updates for pip dependencies
+  #   #   - package-ecosystem: "pip"
+  #   #   - directory: "/"

@@ -1,0 +1,7 @@
+content = open('/Users/colin/Development/sc-oam-app/web/src/components/Layout/MainCanvas.tsx', 'r').read()
+content = content.replace("import { LogoCanvas } from '../LogoCoin/LogoCoin';", "import { LogoCanvas } from '../LogoCanvas/LogoCanvas';")
+content = content.replace("import { ThreeCanvas } from '../ThreeCanvas/ThreeCanvas';", "import { LogoCanvas } from '../LogoCanvas/LogoCanvas';")
+open('/Users/colin/Development/sc-oam-app/web/src/components/Layout/MainCanvas.tsx', 'w').write(content)
+print('Done')
+print('LogoCanvas count:', content.count('LogoCanvas'))
+print('ThreeCanvas count:', content.count('ThreeCanvas'))

@@ -1,0 +1,9 @@
+# Game Agent Python dependencies
+# Extends the base agent requirements with game-specific packages
+
+fastapi>=0.104.0
+uvicorn[standard]>=0.27.0
+python-dotenv>=1.0.0
+
+# core_lib is provided by the OAM core package (internal dependency)
+# scdatatools is installed via Dockerfile.agent

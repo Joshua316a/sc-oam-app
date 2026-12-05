@@ -1,0 +1,101 @@
+# ─── Agent: Game Extraction Agent ──────────────────────────────────────
+# Agent type: gameagnt
+# Role: extraction
+# Description: Standalone Game Agent with extraction pipeline.
+#              Discovers local Star Citizen installation, registers with
+#              Core backend via autodiscovery, and runs extraction.
+#
+# Usage:
+#   ./run.sh dev gameagnt          # Development with core
+#   ./run.sh qa  gameagnt          # QA testing
+#   ./run.sh prod gameagnt         # Production deployment
+#
+# Standalone deployment (without run.sh):
+#   docker compose -f docker-compose.yml -f docker-compose.qa.yml \
+#     -f docker-compose.agent.game_agent.yml up -d
+# ============================================================================
+
+services:
+  game-agent:
+    # Build from project root using the agent Dockerfile
+    build:
+      context: ..
+      dockerfile: Dockerfile.agent
+    # Fallback to python image if no agent Dockerfile exists
+    # image: python:3.13-slim
+
+    # Common agent entrypoint script
+    entrypoint: /app/agent_entrypoint.sh
+    command: ""
+
+    # Agent-specific environment
+    environment:
+      - OAM_AGENT=gameagnt
+      - OAM_ROLE=extraction
+      - DEPLOY_ENV=${DEPLOY_ENV:-dev}
+      - OAM_AGENT_HOST=${OAM_AGENT_HOST:-game-agent}
+      - OAM_AGENT_PORT=8000
+      - OAM_CORE_BACKEND_URL=http://backend:${SERVICE_BASE_PORT:-8000}/api
+      - OAM_HEARTBEAT_INTERVAL=15
+      - GAME_ROOT_PATH=${GAME_ROOT_PATH:-}
+      - PYTHONUNBUFFERED=1
+
+    # Volume: host source mounted read-only (dev) or nothing (qa/prod)
+    volumes:
+      - ./agents/game_agent:/app:ro   # ← Your agent source code
+
+    # Port mapping
+    ports:
+      - "${GAME_AGENT_PORT:-18001}:8000"
+
+    # Depends on core backend being healthy (for registration)
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    # Networks - connects to oam-net to reach backend
+    networks:
+      - oam-net
+
+    # Health check via heartbeat (agent reports to Core, not HTTP)
+    # The agent registers with Core and sends heartbeats; Core tracks
+    # agent health via heartbeat staleness (>90s = stale).
+    # Container health is "Up" while the process runs.
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f game_agent.py > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 📊 Usage Notes
+# ═══════════════════════════════════════════════════════════════════════════
+
+# **dev profile** (docker-compose.dev.yml):
+#   - Source mounts enabled for live editing
+#   - Container: sc-oam-dev-game-agent-1
+#   - GAME_ROOT_PATH can be set to point at local SC install
+
+# **qa profile** (docker-compose.qa.yml):
+#   - No source mounts (built artifacts only)
+#   - Container: sc-oam-qa-game-agent-1
+#   - GAME_ROOT_PATH not typically set (no game client in QA)
+
+# **prod profile** (docker-compose.prod.yml):
+#   - Self-contained, no source mounts
+#   - Container: sc-oam-prod-game-agent-1
+#   - GAME_ROOT_PATH set to game server install path
+
+# **Standalone (remote game PC):**
+#   # On a separate machine with Star Citizen installed:
+#   docker compose -f docker-compose.yml -f docker-compose.qa.yml \
+#     -f docker-compose.agent.game_agent.yml up -d
+#   # Set GAME_ROOT_PATH to your SC install:
+#   GAME_ROOT_PATH="C:\Program Files\Roberts Space Industries\StarCitizen\LIVE" \
+#   docker compose ... up -d
+
+# Usage:
+#   ./run.sh dev gameagnt          # Development with core agent
+#   ./run.sh qa  gameagnt          # QA testing
+#   ./run.sh prod gameagnt         # Production deployment

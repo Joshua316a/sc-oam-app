@@ -1,0 +1,51 @@
+FROM python:3.13-slim
+
+# ─── System Dependencies ───
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+
+# ─── Python Dependencies ───
+COPY requirements-agent.txt .
+RUN pip install --no-cache-dir -r requirements-agent.txt
+
+# scdatatools from fork (handles P4K, DCB, SOCPAC natively)
+RUN pip install --no-cache-dir --no-deps git+https://github.com/Joshua316a/scdatatools.git
+
+# scdatatools runtime dependencies (pulled in by its __init__.py chain)
+RUN pip install --no-cache-dir \
+    rich \
+    termcolor \
+    pyquaternion \
+    zstandard \
+    pycryptodome \
+    setuptools \
+    xxhash \
+    sentry-sdk \
+    humanize \
+    hexdump \
+    fnvhash \
+    packaging \
+    Pillow
+
+# Stub modules not on PyPI (required by scdatatools import chain)
+COPY create_stubs.sh /tmp/create_stubs.sh
+RUN chmod +x /tmp/create_stubs.sh && /tmp/create_stubs.sh
+
+# ─── Agent Source ───
+# Mount agent-specific source at runtime via docker-compose volumes:
+#   - ./agents/<agent-name>/<agent_module>.py:/app/<agent_module>.py:ro
+#   - ./core_lib:/app/core_lib:ro  (optional, for OAMBaseAgent)
+COPY core_lib/ ./core_lib/
+COPY api/ ./api/
+# Agent source (game_agent.py) is mounted via docker-compose volume
+
+# ─── Entrypoint Script ───
+COPY agent_entrypoint.sh .
+RUN chmod +x agent_entrypoint.sh
+
+# ─── Expose Ports ───
+EXPOSE 8000
+
+# ─── Entry Point ───
+ENTRYPOINT ["/app/agent_entrypoint.sh"]
+CMD [""]

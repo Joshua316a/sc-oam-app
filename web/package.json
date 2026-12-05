@@ -1,0 +1,44 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "description": "React + Vite + Tailwind frontend for sc-oam-app",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run predeploy && vite build",
+    "predeploy": "node src/components/Layout/pre-deploy-check.cjs",
+    "postbuild": "node src/components/Layout/post-build-check.cjs",
+    "lint": "eslint . --ext js,jsx --report-unused-disable-directives && rm -rf node_modules/.cache",
+    "type-check": "tsc --noEmit",
+    "hoist-fix": "node src/components/Layout/hoist-fix.cjs",
+    "hoist-check": "node src/components/Layout/hoist-check.cjs",
+    "preview": "vite preview",
+    "watch-deploy": "node watch-and-deploy.cjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.2",
+    "@types/three": "^0.187.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "react-router-dom": "^6.25.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.17",
+    "eslint": "^8.57.0",
+    "eslint-plugin-react": "^7.34.3",
+    "eslint-plugin-react-hooks": "^4.6.2",
+    "postcss": "^8.4.38",
+    "tailwindcss": "^3.4.4",
+    "typescript": "^5.5.2",
+    "vite": "^5.3.1"
+  }
+}

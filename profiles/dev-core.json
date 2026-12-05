@@ -1,0 +1,31 @@
+{
+    "general": {
+        "identify_components": ["core", "game-agent"],
+        "platform": "dev",
+        "description": "Dev platform profile"
+    },
+    "components": [
+        {
+            "id": "core",
+            "active": true,
+            "settings": {
+                "environment": "dev",
+                "agent": "core",
+                "base_port": 8001,
+                "frontend_port": 3001,
+                "game_data": ""
+            }
+        },
+        {
+            "id": "game-agent",
+            "active": false,
+            "settings": {
+                "environment": "dev",
+                "agent": "gameagnt",
+                "base_port": 8001,
+                "frontend_port": 3001,
+                "game_data": ""
+            }
+        }
+    ]
+}

@@ -1,0 +1,51 @@
+# ─── Agent: Database ────────────────────────────────────────────────────────
+# Agent type: db
+# Role: Database service for Core stack
+# Used by: Core agent (backend + frontend + database)
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+
+    # Database configuration - profile-specific overrides
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-sc_oam_dev}
+      - POSTGRES_USER=${POSTGRES_USER:-oam_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changed_at_deployment}
+      - DB_ACCESS_MODE=${DB_ACCESS_MODE:-lan}
+      - DB_ALLOWED_IPS=${DB_ALLOWED_IPS:-}
+
+    # Volume: persistent data storage
+    volumes:
+      - production_db:/var/lib/postgresql/data
+      # Init script for PostgreSQL access management (pg_hba.conf generation)
+      - ./docker-entrypoint-initdb.d/01-init-db.sh:/docker-entrypoint-initdb.d/01-init-db.sh:ro
+
+    # Networks - shared across all profiles
+    networks:
+      - oam-net
+
+    # Database health check
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-oam_user} -d ${POSTGRES_DB:-sc_oam_dev}"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+# ════════════════════════════════════════════════════════════════════════════════
+# 📊 Database Agent - Profile Integration
+# ════════════════════════════════════════════════════════════════════════════════
+
+# **dev profile** (docker-compose.dev.yml):
+#   - Volume: production_db defined in docker-compose.yml
+#   - Environment: POSTGRES_DB=sc_oam_dev
+
+# **qa profile** (docker-compose.qa.yml):
+#   - Volume: production_db defined in docker-compose.yml
+#   - Environment: POSTGRES_DB=sc_oam_qa (overridden via .env or compose env block)
+
+# **prod profile** (docker-compose.prod.yml):
+#   - Volume: production_db defined in docker-compose.yml
+#   - Environment: POSTGRES_DB=sc_oam_prod (overridden via .env or compose env block)

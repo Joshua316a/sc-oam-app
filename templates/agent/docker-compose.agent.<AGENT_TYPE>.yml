@@ -1,0 +1,96 @@
+# ─── Agent: <AGENT_TYPE> ─────────────────────────────────────────────────
+# Agent type: <AGENT_TYPE>
+# Role: <AGENT_ROLE>
+# Description: <DESCRIPTION>
+# Responsibilities: <RESPONSIBILITIES>
+#
+# Copy this file to docker-compose.agent.<AGENT_TYPE>.yml and edit the
+# <PLACEHOLDERS>. Then reference it in run.sh:
+#   ./run.sh dev <AGENT_TYPE>
+# ============================================================================
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 📝 Per-Agent Configuration (edit these)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Agent identification (set via environment)
+#   - OAM_AGENT=<AGENT_TYPE>        (e.g. monitoring, fleet, warehouse)
+#   - OAM_ROLE=<AGENT_ROLE>         (e.g. monitor, collector, executor)
+#   - DEPLOY_ENV=dev|qa|prod
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 🐍 Agent Service
+# ═══════════════════════════════════════════════════════════════════════════
+
+services:
+  <agent-service-name>:
+    # Build from the project root Dockerfile (Python agent image)
+    build:
+      context: ..
+      dockerfile: Dockerfile.agent  # optional: create a dedicated agent Dockerfile
+      # Or use an existing image:
+      # image: python:3.11-slim
+
+    # Agent-specific environment
+    environment:
+      - OAM_AGENT=<AGENT_TYPE>
+      - OAM_ROLE=<AGENT_ROLE>
+      - DEPLOY_ENV=${DEPLOY_ENV:-dev}
+      - OAM_AGENT_HOST=<AGENT_HOST>
+      - OAM_AGENT_PORT=<AGENT_PORT>
+      - OAM_CORE_BACKEND_URL=http://backend:${SERVICE_BASE_PORT:-8000}/api
+      - OAM_HEARTBEAT_INTERVAL=30
+
+    # Entrypoint: common agent entrypoint script
+    entrypoint: /app/agent_entrypoint.sh
+    command: ""
+
+    # Volume: host source mounted read-only (dev) or nothing (qa/prod)
+    volumes:
+      - ./agents/<AGENT_TYPE>:/app:ro   # ← Your agent source code
+      # - ./game_data:/game/data        # ← Optional: game data volume
+
+    # Port mapping - profile-dependent
+    ports:
+      - "<AGENT_HOST_PORT>:<AGENT_PORT>"
+
+    # Depends on core backend being healthy (for registration)
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    # Networks - connects to oam-net to reach backend
+    networks:
+      - oam-net
+
+    # Health check - agent's /health endpoint
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:<AGENT_PORT>/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 📊 Profile Integration Notes
+# ═══════════════════════════════════════════════════════════════════════════
+
+# **dev profile** (docker-compose.dev.yml):
+#   - Source mounts enabled for live editing
+#   - Ports mapped to host
+#   - Container: sc-oam-dev-<agent-service-name>-1
+
+# **qa profile** (docker-compose.qa.yml):
+#   - No source mounts (built artifacts only)
+#   - Static ports
+#   - Container: sc-oam-qa-<agent-service-name>-1
+
+# **prod profile** (docker-compose.prod.yml):
+#   - Self-contained, no source mounts
+#   - Internal ports only (behind reverse proxy)
+#   - Container: sc-oam-prod-<agent-service-name>-1
+
+# Usage:
+#   ./run.sh dev <AGENT_TYPE>          # Development
+#   ./run.sh qa  <AGENT_TYPE>          # QA testing
+#   ./run.sh prod <AGENT_TYPE>         # Production

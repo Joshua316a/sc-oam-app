@@ -1,0 +1,33 @@
+# ─── Development Profile Composition ────────────────────────────────────────
+# Profile: dev
+# Purpose: Local development with edit-on-the-fly capability
+# This file is NOT standalone — it composes agent-specific compose files.
+#
+# Compose with:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml \
+#     -f docker-compose.agent.core.yml -f docker-compose.agent.web.yml up
+#
+# Ports: set via SERVICE_BASE_PORT and SERVICE_FRONTEND_PORT env vars
+#   from run.sh (default: 8001/3001 for dev)
+
+# ════════════════════════════════════════════════════════════════════════
+# 📦 Volumes
+# ════════════════════════════════════════════════════════════════════════
+
+volumes:
+  db_data:
+    # Used for SQLite host persistence (dev profile)
+    node_modules:
+    # Node.js modules cache
+    # Persists across container restarts
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 📋 Dev-Specific Notes
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Port configuration for dev profile:
+#   - Backend:  ${SERVICE_BASE_PORT}  (set by run.sh, default: 8001 for dev)
+#   - Frontend: ${SERVICE_FRONTEND_PORT}  (set by run.sh, default: 3001 for dev)
+#   - run.sh defaults:  SERVICE_BASE_PORT=8001, SERVICE_FRONTEND_PORT=3001
+#   - Override with:  ./run.sh dev core --base-port 9000 --frontend-port 3003
+#   - Vite HMR and uvicorn --reload both use these ports

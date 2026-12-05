@@ -1,0 +1,8 @@
+# Base Python dependencies for OAM agents
+# Each agent can extend this in its own requirements.txt
+
+fastapi>=0.104.0
+uvicorn[standard]>=0.27.0
+python-dotenv>=1.0.0
+sqlalchemy>=2.0.0
+psycopg2-binary>=2.9.0

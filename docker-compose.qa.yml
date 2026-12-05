@@ -1,0 +1,46 @@
+# ─── QA Profile Composition ─────────────────────────────────────────────────
+# Profile: qa
+# Purpose: Quality Assurance - black-box testing of released versions
+# This file is NOT standalone — it composes agent-specific compose files.
+#
+# Compose with:
+#   docker compose -f docker-compose.yml -f docker-compose.qa.yml \
+#     -f docker-compose.agent.core.yml -f docker-compose.agent.web.yml up
+#
+# Ports: set via SERVICE_BASE_PORT and SERVICE_FRONTEND_PORT env vars
+#   from run.sh (default: 8000/3000 for all environments)
+
+# ════════════════════════════════════════════════════════════════════════
+# 🌐 Networks (shared with base docker-compose.yml)
+# ════════════════════════════════════════════════════════════════════════
+
+networks:
+  oam-net:
+    name: oam-shared
+    external: true
+
+# ════════════════════════════════════════════════════════════════════════
+# 📦 Volumes (shared with base docker-compose.yml)
+# ════════════════════════════════════════════════════════════════════════
+
+volumes:
+  production_db:
+    # Used by qa and prod profiles for PostgreSQL data persistence
+    # Host-managed in dev, internal in qa/prod containers
+
+# ════════════════════════════════════════════════════════════════════════════════
+# 📋 QA-Specific Notes
+# ═════════════════════════════════════════════════════════════════════════════
+
+# Port configuration for qa profile:
+#   - Backend API:  ${SERVICE_BASE_PORT}  (set by run.sh, default: 8002 for qa)
+#   - Frontend:   ${SERVICE_FRONTEND_PORT}  (set by run.sh, default: 3002 for qa)
+#   - run.sh defaults:  SERVICE_BASE_PORT=8002, SERVICE_FRONTEND_PORT=3002
+#   - Override with:  ./run.sh qa core --base-port 9000 --frontend-port 3003
+#   - Change SERVICE_BASE_PORT and SERVICE_FRONTEND_PORT in run.sh to shift ports
+
+# QA Workflow:
+# 1. Build frontend: cd web && npm run build
+# 2. Run QA: ./run.sh qa core (uses defaults: 8002/3002)
+# 2. Access: API at http://localhost:8002, UI at http://localhost:3002
+# 3. Test previous release while developer works in dev environment

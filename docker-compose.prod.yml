@@ -1,0 +1,38 @@
+# ─── Production Profile Composition ─────────────────────────────────────────
+# Profile: prod
+# Purpose: Production deployment - self-contained, no external dependencies
+# This file is NOT standalone — it composes agent-specific compose files.
+#
+# Compose with:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#     -f docker-compose.agent.core.yml -f docker-compose.agent.web.yml up
+#
+# Ports: set via SERVICE_BASE_PORT and SERVICE_FRONTEND_PORT env vars
+#   from run.sh (default: 8000/3000; prod_offset enables port shifting)
+
+# ════════════════════════════════════════════════════════════════════════
+# 🌐 Networks (inherited from base docker-compose.yml)
+# ════════════════════════════════════════════════════════════════════════
+
+# oam-net is defined as external in docker-compose.yml
+
+# ════════════════════════════════════════════════════════════════════════
+# 📦 Volumes (inherited from base docker-compose.yml)
+# ════════════════════════════════════════════════════════════════════════
+
+# production_db is defined in docker-compose.yml
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 📋 Prod-Specific Notes
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Port configuration for prod profile:
+#   - Backend API:  ${SERVICE_BASE_PORT}  (set by run.sh)
+#   - Frontend:   ${SERVICE_FRONTEND_PORT}  (set by run.sh)
+#   - Override with:  ./run.sh prod core --base-port 9000 --frontend-port 3003
+
+# Production Workflow:
+# 1. Build frontend: cd web && npm run build
+# 2. Build backend image: docker build -t sc-oam-app-backend:latest .
+# 3. Run Prod: ./run.sh prod core (uses defaults: 8000/3000)
+# 4. Access: API at http://localhost:8000, UI at http://localhost:3000

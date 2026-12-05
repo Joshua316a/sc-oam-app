@@ -1,0 +1,150 @@
+/* === Star Citizen Style Guide v0.1.0 === */
+
+/* CSS Reset */
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+/* Page Background & Font */
+html {
+    background: #0a0a0f;
+    color: #e0e0e8;
+}
+body {
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0a0a0f;
+    color: #e0e0e8;
+    min-height: 100vh;
+    line-height: 1.6;
+    margin: 0;
+}
+
+/* Links */
+a { color: #00d4aa; text-decoration: none; transition: color 0.2s ease; }
+a:hover { color: #00f5c4; }
+
+/* Layout */
+.container { max-width: 960px; margin: 0 auto; padding: 0 1.5rem; }
+.header { padding: 2rem 0; border-bottom: 1px solid #2a2a3a; margin-bottom: 2rem; }
+.header h1 { font-size: 1.75rem; font-weight: 600; color: #e0e0e8; }
+.header p { color: #7a7a8a; font-size: 0.875rem; margin-top: 0.5rem; }
+
+/* Buttons */
+.btn {
+    display: inline-block;
+    padding: 0.75rem 1.5rem;
+    background: #12121a;
+    border: 1px solid #ff6b2c;
+    border-radius: 8px;
+    color: #ff6b2c;
+    font-size: 1rem;
+    font-weight: 500;
+    margin: 0.25rem;
+    transition: all 0.2s ease;
+}
+.btn:hover { background: #ff6b2c; color: #0a0a0f; }
+.btn-large {
+    padding: 1rem 2rem;
+    font-size: 1.25rem;
+}
+
+/* Feature Cards (dev page) */
+.feature-card {
+    background: #12121a;
+    border: 1px solid #2a2a3a;
+    border-radius: 8px;
+    padding: 1.5rem;
+    transition: all 0.2s ease;
+    position: relative;
+}
+.feature-card::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, #ff6b2c, #00d4aa, #ff6b2c);
+    border-radius: 8px 8px 0 0;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+}
+.feature-card:hover::before { opacity: 1; }
+.feature-card:hover { border-color: #ff6b2c; transform: translateY(-3px); box-shadow: 0 4px 12px rgba(255, 107, 44, 0.15); }
+.feature-card h3 {
+    font-size: 1rem;
+    font-weight: 600;
+    color: #ff6b2c;
+    margin-bottom: 0.25rem;
+    padding-bottom: 0.25rem;
+    border-bottom: 1px solid #2a2a3a;
+    display: inline-block;
+}
+.feature-card p {
+    font-size: 0.825rem;
+    color: #7a7a8a;
+    margin: 0.1rem 0 0 0;
+    line-height: 1.4;
+}
+
+/* Feature Links */
+.feature-link {
+    display: inline-block;
+    padding: 0.5rem 1rem;
+    background: rgba(255, 107, 44, 0.1);
+    border: 1px solid #ff6b2c;
+    border-radius: 8px;
+    color: #ff6b2c;
+    font-size: 0.875rem;
+    font-weight: 500;
+    margin: 0.25rem;
+    transition: all 0.2s ease;
+}
+.feature-link:hover { background: #ff6b2c; color: #0a0a0f; }
+
+/* Status Dot */
+.status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #00d4aa;
+    margin-right: 0.5rem;
+    animation: pulse 2s ease infinite;
+}
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+/* Default Badge */
+.default-badge {
+    display: inline-block;
+    padding: 0.1rem 0.5rem;
+    background: rgba(0, 212, 170, 0.15);
+    border: 1px solid #00d4aa;
+    border-radius: 8px;
+    font-size: 0.75rem;
+    color: #00d4aa;
+    margin-left: 0.5rem;
+}
+
+/* Divider */
+.divider { height: 1px; background: #2a2a3a; margin: 2rem 0; }
+
+/* Footer */
+.footer {
+    margin-top: 2rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid #2a2a3a;
+    font-size: 0.75rem;
+    color: #7a7a8a;
+}
+
+/* Responsive */
+@media (max-width: 480px) {
+    .feature-link {
+        width: 100%;
+        text-align: center;
+        margin: 0.25rem 0;
+    }
+}
