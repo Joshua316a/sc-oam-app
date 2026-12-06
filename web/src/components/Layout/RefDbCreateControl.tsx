@@ -44,6 +44,8 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
 
   useEffect(() => {
     loadAllData();
+    const interval = setInterval(loadAllData, 5000);
+    return () => clearInterval(interval);
   }, []);
 
   const loadAllData = async () => {
