@@ -162,6 +162,76 @@ def ensure_shared_network():
         return False
 
 
+def _provision_oauth_credentials(env_vars: dict) -> None:
+    """Auto-provision Google OAuth credentials from config/client_secret.json.
+
+    If GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not already available
+    (from shell env or .env file), check config/client_secret.json and
+    auto-generate .env from it so `./run.sh` works end-to-end without
+    manually running scripts/setup_oauth_env.py.
+
+    Never overwrites existing OAuth values already in .env.
+    """
+    import json
+
+    client_secret_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "config", "client_secret.json"
+    )
+    if not os.path.isfile(client_secret_path):
+        return
+
+    try:
+        with open(client_secret_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return
+
+    # Google OAuth client secret JSON can be "web" or "installed" type
+    client_data = data.get("web") or data.get("installed")
+    if not client_data:
+        return
+
+    client_id = client_data.get("client_id")
+    client_secret = client_data.get("client_secret")
+
+    if not client_id or not client_secret:
+        return
+
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+    # Read existing .env content if it exists
+    existing_lines = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r") as f:
+            existing_lines = f.readlines()
+
+    # Remove any existing OAuth lines so we don't duplicate them
+    existing_lines = [
+        l
+        for l in existing_lines
+        if not l.strip().startswith("GOOGLE_CLIENT_ID=")
+        and not l.strip().startswith("GOOGLE_CLIENT_SECRET=")
+    ]
+
+    # Add OAuth credentials
+    oauth_section = [
+        "",
+        "# Google OAuth credentials - auto-provisioned from config/client_secret.json",
+        f"GOOGLE_CLIENT_ID={client_id}",
+        f"GOOGLE_CLIENT_SECRET={client_secret}",
+    ]
+
+    with open(env_path, "w") as f:
+        f.writelines(existing_lines)
+        f.write("\n".join(oauth_section) + "\n")
+
+    print(f"🔑 Auto-provisioned OAuth credentials from {client_secret_path}")
+    print(f"   Written GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to {env_path}")
+
+    env_vars["GOOGLE_CLIENT_ID"] = client_id
+    env_vars["GOOGLE_CLIENT_SECRET"] = client_secret
+
+
 # ── Docker Compose Command Builder ─────────────────────────────────────────
 
 def build_compose_command(env, agent, base_port, frontend_port, game_data, profile_name="", profile=None):
@@ -263,9 +333,25 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
     # OAuth credentials for Google authentication
     # These come from environment variables set by the host (e.g., via .env file)
     # and are passed through to Docker Compose. Never hardcode secrets here.
+    # If not available from shell env or .env, auto-provision from
+    # config/client_secret.json (Google Cloud Console download).
+    _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     for env_var in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"):
-        if env_var in os.environ:
-            env_vars[env_var] = os.environ[env_var]
+        value = os.environ.get(env_var)
+        if value is None and os.path.isfile(_env_path):
+            # Manually read .env as a fallback (engine.py doesn't use dotenv)
+            with open(_env_path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith(f"{env_var}="):
+                        value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        if value:
+            env_vars[env_var] = value
+
+    # Auto-provision from config/client_secret.json if credentials still missing
+    if not env_vars.get("GOOGLE_CLIENT_ID") or not env_vars.get("GOOGLE_CLIENT_SECRET"):
+        _provision_oauth_credentials(env_vars)
 
     # Build the up command
     cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "up", "--build", "--remove-orphans", "--detach"]

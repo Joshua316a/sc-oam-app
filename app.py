@@ -5,6 +5,11 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
+
+# Load .env file so environment variables (e.g., GOOGLE_CLIENT_ID) are available
+# to os.getenv() calls throughout the application.
+load_dotenv()
 
 # Version from single source of truth: _version.py
 from _version import __version__
@@ -37,6 +42,20 @@ async def log_requests(request: Request, call_next):
         response.status_code,
         process_time,
     )
+    return response
+
+
+# ── Cache-Control Middleware ─────────────────────────────────────────────
+# Prevent browsers from caching API responses so polling endpoints
+# (e.g., GET /api/agents/jobs used by JobHistoryControl) always return
+# fresh data without requiring a manual page refresh.
+@app.middleware("http")
+async def add_cache_control_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
     return response
 
 # CORS configuration
