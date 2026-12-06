@@ -785,17 +785,19 @@ class GameAgent(OAMBaseAgent):
                 )
 
                 if result.get("status") == "success":
-                    total_records = result.get("total_metadata_records", 0)
+                    total_metadata = result.get("total_metadata_records", 0)
+                    total_content = result.get("total_content_records", 0)
+                    total_dcb = result.get("total_dcb_records", 0)
                     all_results["environments"][env] = {
                         "status": "success",
                         "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                        "total_records": total_records,
+                        "total_records": total_metadata,
                         "databases_created": result.get("databases_created", {}),
                     }
                     all_results["total_p4k_files"] += result.get("p4k_files_scanned", 0)
 
                     # Aggregate record counts
-                    all_results["total_records_env"] = all_results.get("total_records_env", 0) + total_records
+                    all_results["total_records_env"] = all_results.get("total_records_env", 0) + total_metadata
 
                     # Track database paths and register each database with Core
                     for cat, db_path in result.get("databases_created", {}).items():
@@ -812,11 +814,22 @@ class GameAgent(OAMBaseAgent):
                             except Exception:
                                 pass
                             timestamp_str = time.strftime('%Y-%m-%dT%H:%M', time.localtime())
+
+                            # Per-table record counts for each database category
+                            if cat == "raw_entries":
+                                record_counts = {"raw": total_metadata}
+                            elif cat == "parsed_content":
+                                record_counts = {"parsed_content": total_content}
+                            elif cat == "oam_records":
+                                record_counts = {"oam_records": total_dcb}
+                            else:
+                                record_counts = {"raw": total_metadata}
+
                             self._register_extracted_database(
                                 build_number=build_number,
                                 database_path=f"postgresql://oam_user:password@db:5432/sc_oam_qa",
                                 database_name=f"{release_version}-{env}-{build_number}_{timestamp_str}.db",
-                                record_counts={"raw": total_records},
+                                record_counts=record_counts,
                                 environment=env,
                                 phase_status=result.get("phase_status", []),
                                 job_id=job_id,
@@ -826,7 +839,7 @@ class GameAgent(OAMBaseAgent):
                         "Extraction successful for %s: %d files, %d records",
                         env,
                         result.get("p4k_files_scanned", 0),
-                        total_records,
+                        total_metadata,
                     )
                     # Log extraction completion
                     log_operation(
@@ -837,7 +850,7 @@ class GameAgent(OAMBaseAgent):
                             "environment": env,
                             "build_number": self.game_metadata.get(env, {}).get("build_number"),
                             "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                            "total_records": total_records,
+                            "total_records": total_metadata,
                             "databases_created": len(result.get("databases_created", {})),
                         },
                     )
@@ -1115,7 +1128,9 @@ class GameAgent(OAMBaseAgent):
 
             if result.get("status") == "success":
                 db_paths = []
-                total_records = result.get("total_metadata_records", 0)
+                total_metadata = result.get("total_metadata_records", 0)
+                total_content = result.get("total_content_records", 0)
+                total_dcb = result.get("total_dcb_records", 0)
                 for cat, db_path in result.get("databases_created", {}).items():
                     db_paths.append(db_path)
                     if build_number:
@@ -1127,11 +1142,22 @@ class GameAgent(OAMBaseAgent):
                         except Exception:
                             pass
                         timestamp_str = time.strftime('%Y-%m-%dT%H:%M', time.localtime())
+
+                        # Per-table record counts for each database category
+                        if cat == "raw_entries":
+                            record_counts = {"raw": total_metadata}
+                        elif cat == "parsed_content":
+                            record_counts = {"parsed_content": total_content}
+                        elif cat == "oam_records":
+                            record_counts = {"oam_records": total_dcb}
+                        else:
+                            record_counts = {"raw": total_metadata}
+
                         self._register_extracted_database(
                             build_number=build_number,
                             database_path=f"postgresql://oam_user:password@db:5432/sc_oam_qa",
                             database_name=f"{release_version}-{environment}-{build_number}_{timestamp_str}.db",
-                            record_counts={"raw": total_records},
+                            record_counts=record_counts,
                             environment=environment,
                             phase_status=result.get("phase_status", []),
                             job_id=job_id,
@@ -1163,7 +1189,7 @@ class GameAgent(OAMBaseAgent):
                         "build_number": build_number,
                         "job_id": job_id,
                         "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                        "total_records": total_records,
+                        "total_records": total_metadata,
                         "databases_created": len(db_paths),
                     },
                 )
@@ -1177,7 +1203,7 @@ class GameAgent(OAMBaseAgent):
                         "total_files": total_p4k,
                         "current_phase": "completed",
                         "databases_created": db_paths,
-                        "record_counts": {"raw": total_records},
+                        "record_counts": {"raw": total_metadata},
                     })
                 except Exception as exc:
                     self.logger.warning(
