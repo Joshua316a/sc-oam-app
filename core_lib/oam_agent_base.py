@@ -55,7 +55,10 @@ from core_lib import get_env_str, get_env_int, get_env_bool, setup_logging, get_
 DEFAULT_HEARTBEAT_INTERVAL = 30  # seconds
 DEFAULT_HEARTBEAT_TIMEOUT = 10   # seconds
 DEFAULT_REGISTRATION_RETRY = 5   # seconds
+REGISTRATION_RETRY_BACKOFF = 2.0  # exponential backoff multiplier
+MAX_REGISTRATION_RETRY = 120  # seconds max between retries
 CONFIG_DIR = Path.home() / ".config" / "sc-oam-app" / "agents"
+STORED_AGENT_ID_PATH = Path.home() / ".config" / "sc-oam-app" / "agent_id"
 
 # ─── Network Broadcast Autodiscovery ────────────────────────────────────
 
@@ -72,7 +75,7 @@ DISCOVERY_BROADCAST_TIMEOUT = 10  # seconds to wait for Core ACK before HTTP fal
 @dataclass
 class AgentInfo:
     """Serialized agent information for registration/discovery."""
-    agent_id: str
+    agent_id: Optional[str] = None  # None = Core assigns on first registration
     agent_type: str          # core | gameagnt | web | <custom>
     agent_role: str          # primary | extraction | frontend | <custom>
     deploy_env: str          # dev | qa | prod
@@ -120,11 +123,11 @@ class OAMBaseAgent(ABC):
         config_path: Optional[Path] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ):
-        # ── Identity (from env vars with sensible defaults) ────────────
-        # Priority: explicit agent_id > OAM_AGENT_ID env var > deterministic UUID5 GUID
-        # derived from the host's machine-id + port. This ensures agent_id is stable
-        # across container rebuilds/restarts, and that multiple agents on the same
-        # host (different ports) get distinct agent_ids.
+        # ── Identity ─────────────────────────────────────────────────────
+        # Priority: explicit agent_id > OAM_AGENT_ID env var > stored agent_id
+        # (from previous Core assignment) > deterministic UUID5 GUID derived
+        # from the host's machine-id + port. When none of these are available,
+        # agent_id is set to None and Core will assign one on first registration.
         import uuid
         from pathlib import Path
 
@@ -142,23 +145,31 @@ class OAMBaseAgent(ABC):
         )
 
         if agent_id:
+            # 1) Explicit constructor argument (highest priority)
             self.agent_id = agent_id
         else:
             env_agent_id = get_env_str("OAM_AGENT_ID")
             if env_agent_id:
+                # 2) Environment variable override
                 self.agent_id = env_agent_id
             else:
-                # Include port so multiple agents on the same host get distinct IDs
-                agent_port = port if port else get_env_int("OAM_AGENT_PORT", 8000)
-                machine_id_for_guid = f"{self.machine_id}:{agent_port}"
+                # 3) Stored agent_id from previous Core assignment
+                stored_id = self._load_stored_agent_id()
+                if stored_id:
+                    self.agent_id = stored_id
+                else:
+                    # 4) Deterministic UUID5 from machine-id (fallback if Core
+                    #    cannot assign an identifier, e.g., offline mode)
+                    agent_port = port if port else get_env_int("OAM_AGENT_PORT", 8000)
+                    machine_id_for_guid = f"{self.machine_id}:{agent_port}"
 
-                # Check for container-specific UUID (systemd Container Interface spec)
-                container_uuid = os.getenv("CONTAINER_UUID") or self._read_file(
-                    Path("/run/host/container-uuid")
-                )
-                if container_uuid:
-                    machine_id_for_guid = f"{container_uuid}:{agent_port}"
-                self.agent_id = f"{agent_type or 'agent'}-{uuid.uuid5(OAM_AGENT_UUID_NAMESPACE, machine_id_for_guid)}"
+                    # Check for container-specific UUID (systemd Container Interface spec)
+                    container_uuid = os.getenv("CONTAINER_UUID") or self._read_file(
+                        Path("/run/host/container-uuid")
+                    )
+                    if container_uuid:
+                        machine_id_for_guid = f"{container_uuid}:{agent_port}"
+                    self.agent_id = f"{agent_type or 'agent'}-{uuid.uuid5(OAM_AGENT_UUID_NAMESPACE, machine_id_for_guid)}"
         self.agent_type = agent_type or get_env_str("OAM_AGENT", "agent")
         self.agent_role = agent_role or get_env_str("OAM_ROLE", "worker")
         self.deploy_env = deploy_env or get_env_str("DEPLOY_ENV", "dev")
@@ -173,7 +184,7 @@ class OAMBaseAgent(ABC):
         )
 
         # ── Paths ──────────────────────────────────────────────────────
-        self.config_path = config_path or (CONFIG_DIR / f"{self.agent_id}.json")
+        self.config_path = config_path or (CONFIG_DIR / f"{self.agent_id or 'unregistered'}.json")
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
         # ── Logging ────────────────────────────────────────────────────
@@ -386,6 +397,33 @@ class OAMBaseAgent(ABC):
         except Exception:
             return "unknown-host"
 
+    def _load_stored_agent_id(self) -> Optional[str]:
+        """Load previously assigned agent_id from persistent storage.
+
+        Returns the stored agent_id if present, otherwise None.
+        """
+        try:
+            if STORED_AGENT_ID_PATH.exists():
+                stored = STORED_AGENT_ID_PATH.read_text().strip()
+                if stored:
+                    return stored
+        except (OSError, IOError):
+            pass
+        return None
+
+    def _save_agent_id(self, agent_id: str) -> None:
+        """Persist assigned agent_id to disk for use across restarts.
+
+        Once Core assigns an identifier, the agent stores it locally so
+        subsequent restarts reuse the same ID without contacting Core for
+        a new assignment.
+        """
+        try:
+            STORED_AGENT_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
+            STORED_AGENT_ID_PATH.write_text(agent_id + "\n")
+        except (OSError, IOError) as exc:
+            self.logger.warning("Failed to save agent_id: %s", exc)
+
     # ── Network Broadcast Autodiscovery ──────────────────────────────
 
     def _setup_broadcast_socket(self) -> None:
@@ -545,21 +583,40 @@ class OAMBaseAgent(ABC):
         return self._register_via_http(retry=retry)
 
     def _register_via_http(self, retry: bool = False) -> bool:
-        """Register via HTTP POST to the Core backend."""
+        """Register via HTTP POST to the Core backend.
+
+        If agent_id is None, Core assigns a UUID4 identifier which is
+        stored persistently for use across restarts.
+        """
         if not self.core_backend_url:
             return False
 
-        info = self._agent_info()
-        url = f"{self.core_backend_url}/agents/register"
-        payload = json.dumps(info.to_dict()).encode()
-
         attempt = 0
+        backoff = DEFAULT_REGISTRATION_RETRY
         while self.is_running():
             attempt += 1
+            info = self._agent_info()
+            url = f"{self.core_backend_url}/agents/register"
+            payload = json.dumps(info.to_dict()).encode()
+
             try:
                 req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 with urlopen(req, timeout=DEFAULT_HEARTBEAT_TIMEOUT) as resp:
                     if resp.status in (200, 201):
+                        try:
+                            body = json.loads(resp.read().decode())
+                            assigned_id = body.get("agent_id")
+                            if assigned_id and assigned_id != self.agent_id:
+                                self.agent_id = assigned_id
+                                self._save_agent_id(self.agent_id)
+                                # Rebuild config_path with assigned ID
+                                self.config_path = CONFIG_DIR / f"{self.agent_id}.json"
+                                self.logger.info(
+                                    "Core assigned agent_id %s, saved persistently",
+                                    self.agent_id,
+                                )
+                        except (json.JSONDecodeError, KeyError, OSError, IOError):
+                            pass
                         self.on_registered(info)
                         self.logger.info("Registered with core backend")
                         return True
@@ -578,6 +635,16 @@ class OAMBaseAgent(ABC):
                         error_body,
                         extra={"agent_id": self.agent_id},
                     )
+                    # If we had a stored ID and it conflicts, clear it and let Core assign a new one
+                    if self.agent_id and not get_env_str("OAM_AGENT_ID"):
+                        self.logger.warning("Clearing conflicting stored agent_id, will request new assignment")
+                        self.agent_id = None
+                        try:
+                            if STORED_AGENT_ID_PATH.exists():
+                                STORED_AGENT_ID_PATH.unlink()
+                        except (OSError, IOError):
+                            pass
+                        continue  # retry with agent_id=None so Core assigns a new one
                     return False
                 self.logger.warning(
                     "Registration attempt %d failed: %s", attempt, exc,
@@ -588,9 +655,12 @@ class OAMBaseAgent(ABC):
                     "Registration attempt %d failed: %s", attempt, exc,
                     extra={"agent_id": self.agent_id, "attempt": attempt},
                 )
+
             if not retry:
                 return False
-            self.sleep(DEFAULT_REGISTRATION_RETRY)
+            # Exponential backoff with jitter, capped at MAX_REGISTRATION_RETRY
+            sleep_time = min(backoff * (2 ** (attempt - 1)), MAX_REGISTRATION_RETRY)
+            self.sleep(sleep_time)
         return False
     def _agent_info(self) -> AgentInfo:
         """Build the current AgentInfo record."""
@@ -610,55 +680,6 @@ class OAMBaseAgent(ABC):
             machine_id=self.machine_id,
         )
 
-    def _register_with_core(self, retry: bool = False) -> bool:
-        """Register this agent with the Core backend for autodiscovery.
-
-        POSTs to /api/agents/register. On success, calls :meth:`on_registered`.
-        """
-        info = self._agent_info()
-        url = f"{self.core_backend_url}/agents/register"
-        payload = json.dumps(info.to_dict()).encode()
-
-        attempt = 0
-        while self.is_running():
-            attempt += 1
-            try:
-                req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urlopen(req, timeout=DEFAULT_HEARTBEAT_TIMEOUT) as resp:
-                    if resp.status in (200, 201):
-                        self.on_registered(info)
-                        self.logger.info("Registered with core backend")
-                        return True
-                    self.logger.warning(
-                        "Registration returned status %s", resp.status,
-                        extra={"agent_id": self.agent_id, "status": resp.status},
-                    )
-            except HTTPError as exc:
-                if exc.code == 409:
-                    try:
-                        error_body = exc.read().decode()
-                    except Exception:
-                        error_body = ""
-                    self.logger.error(
-                        "Registration rejected by Core (409 Conflict): %s",
-                        error_body,
-                        extra={"agent_id": self.agent_id},
-                    )
-                    return False
-                self.logger.warning(
-                    "Registration attempt %d failed: %s", attempt, exc,
-                    extra={"agent_id": self.agent_id, "attempt": attempt},
-                )
-            except (URLError, OSError) as exc:
-                self.logger.warning(
-                    "Registration attempt %d failed: %s", attempt, exc,
-                    extra={"agent_id": self.agent_id, "attempt": attempt},
-                )
-            if not retry:
-                return False
-            self.sleep(DEFAULT_REGISTRATION_RETRY)
-        return False
-
     def _deregister_from_core(self) -> bool:
         """Deregister this agent from the Core backend."""
         url = f"{self.core_backend_url}/agents/{self.agent_id}"
@@ -677,34 +698,60 @@ class OAMBaseAgent(ABC):
             return False
 
     def _heartbeat_loop(self) -> None:
-        """Background thread: periodically send heartbeat to core backend."""
-        url = f"{self.core_backend_url}/agents/{self.agent_id}/heartbeat"
+        """Background thread: periodically send heartbeat to core backend.
+
+        If Core returns 404 (agent not in registry), automatically
+        re-registers instead of just warning — this handles Core restarts
+        that wipe in-memory agent state.
+        """
         while self.is_running():
             self.sleep(self.heartbeat_interval)
             if not self.is_running():
                 break
+
+            # Rebuild URL each iteration in case agent_id was reassigned
+            if not self.agent_id:
+                self.logger.debug("Skipping heartbeat: no agent_id assigned yet")
+                continue
+            url = f"{self.core_backend_url}/agents/{self.agent_id}/heartbeat"
+
             try:
                 info = self._agent_info()
                 payload = json.dumps(info.to_dict()).encode()
                 req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="PUT")
                 with urlopen(req, timeout=DEFAULT_HEARTBEAT_TIMEOUT) as resp:
                     success = resp.status in (200, 204)
-            except (URLError, HTTPError, OSError) as exc:
+            except HTTPError as exc:
+                if exc.code == 404:
+                    # Core doesn't know about this agent — auto-re-register
+                    self.logger.warning(
+                        "Heartbeat 404: agent not in Core registry, auto-re-registering",
+                        extra={"agent_id": self.agent_id},
+                    )
+                    self._register_with_core(retry=True)
+                    self._consecutive_heartbeat_failures = 0
+                    self.on_heartbeat(False)
+                    continue
                 self.logger.debug("Heartbeat failed: %s", exc, extra={"agent_id": self.agent_id})
                 success = False
                 self._consecutive_heartbeat_failures += 1
-                # On consecutive failures, attempt full re-registration via broadcast
-                # so Core can rediscover this agent even if its address changed
-                if self._consecutive_heartbeat_failures >= 2:
-                    self.logger.warning(
-                        "Heartbeat failed %d times, attempting re-registration via broadcast",
-                        self._consecutive_heartbeat_failures,
-                        extra={"agent_id": self.agent_id},
-                    )
-                    self._register_with_core(retry=False)
-                    self._consecutive_heartbeat_failures = 0
-            else:
+            except (URLError, OSError) as exc:
+                self.logger.debug("Heartbeat failed: %s", exc, extra={"agent_id": self.agent_id})
+                success = False
+                self._consecutive_heartbeat_failures += 1
+
+            # On consecutive failures, attempt full re-registration via broadcast
+            if not success and self._consecutive_heartbeat_failures >= 2:
+                self.logger.warning(
+                    "Heartbeat failed %d times, attempting re-registration via broadcast",
+                    self._consecutive_heartbeat_failures,
+                    extra={"agent_id": self.agent_id},
+                )
+                self._register_with_core(retry=True)
                 self._consecutive_heartbeat_failures = 0
+            elif success:
+                self._consecutive_heartbeat_failures = 0
+
             self.on_heartbeat(success)
 
     # ── Health ─────────────────────────────────────────────────────────

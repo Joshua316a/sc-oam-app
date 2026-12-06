@@ -49,10 +49,10 @@ services:
       - type: bind
         source: ${GAME_DATA_HOST_PATH:-./game_data}
         target: /game/data
-      # Local log storage - mount host logs dir so agent logs are visible on host
+      # Mount full config dir so agent_id persists across container rebuilds
       - type: bind
-        source: ${HOME}/.config/sc-oam-app/logs
-        target: /root/.config/sc-oam-app/logs
+        source: ${HOME}/.config/sc-oam-app
+        target: /root/.config/sc-oam-app
       # Stable machine-id for deterministic agent GUID (UUID5 derived from host)
       # Mount host's machine-id so agent_id is stable across container rebuilds
       - type: bind

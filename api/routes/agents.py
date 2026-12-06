@@ -493,7 +493,7 @@ _load_extraction_databases()
 # ─── Request/Response Models ───────────────────────────────────────────
 
 class AgentRegisterRequest(BaseModel):
-    agent_id: str = Field(..., description="Unique agent identifier")
+    agent_id: Optional[str] = Field(None, description="Unique agent identifier (null for Core to assign)")
     agent_type: str = Field(..., description="core | gameagnt | web | <custom>")
     agent_role: str = Field(..., description="primary | extraction | frontend | <custom>")
     deploy_env: str = Field(..., description="dev | qa | prod")
@@ -666,9 +666,33 @@ async def register_agent(payload: AgentRegisterRequest) -> Dict[str, Any]:
     - Existing GUID with different machine_id: Core rejects with conflict —
       the agent must use a different agent_id (different host or regenerated ID).
 
+    If agent_id is null (not provided), Core generates a UUID4 identifier,
+    which the agent stores persistently for use across restarts.
+
     Only after agreement is reached is the agent added to the active _agents
     registry and allowed to send heartbeats.
     """
+    # ── If agent_id is null, Core assigns a UUID4 identifier ───────────
+    agent_id = payload.agent_id
+    if agent_id is None:
+        # Generate a unique ID, retrying on conflict
+        max_attempts = 10
+        for _ in range(max_attempts):
+            candidate = str(uuid.uuid4())
+            conflict = False
+            with _known_agent_guids_lock:
+                for existing_id, existing_info in _known_agent_guids.items():
+                    if existing_info.get("machine_id") == payload.machine_id:
+                        conflict = True
+                        break
+            if not conflict:
+                agent_id = candidate
+                break
+        if agent_id is None:
+            # All attempts conflicted — fall back to machine-id-based UUID
+            agent_id = f"gameagnt-{uuid.uuid5(uuid.UUID('7c1f1b2a-3d4e-5f6a-7b8c-9d0e1f2a3b4c'), payload.machine_id)}"
+    payload.agent_id = agent_id
+
     with _known_agent_guids_lock:
         existing = _known_agent_guids.get(payload.agent_id)
 
