@@ -11,7 +11,58 @@ Welcome to the Org Asset Manager API & Web UI. This guide helps you get up and r
 - [Node.js 18+](https://nodejs.org)
 - [Git](https://git-scm.com)
 
-### macOS / Linux
+### 🔑 Google OAuth Credentials (Optional)
+
+To enable Google OAuth login, you need a Google Cloud client ID and secret. These are **optional** — the app works without them for basic functionality, but Google sign-in will not be available.
+
+**1. Download your client secret JSON**
+- Go to [Google Cloud Console](https://console.cloud.google.com/)
+- Navigate to **APIs & Services → Credentials**
+- Create OAuth 2.0 Client ID credentials (Web application type)
+- Download the JSON file
+
+**2. Save it locally**
+Place the downloaded JSON file at `config/client_secret.json` (relative to the project root):
+```
+sc-oam-app/
+├── config/
+│   └── client_secret.json      ← place your downloaded file here
+├── scripts/
+│   └── setup_oauth_env.py      ← run this to generate .env
+└── ...
+```
+
+**3. Generate your `.env` file**
+Run the setup script to extract credentials and write them to `.env`:
+
+```bash
+# macOS / Linux / Windows
+python3 scripts/setup_oauth_env.py
+```
+
+This creates `.env` in the project root:
+```
+GOOGLE_CLIENT_ID=REDACTED
+GOOGLE_CLIENT_SECRET=REDACTED
+```
+
+**4. Source the .env file**
+
+- **macOS / Linux:**
+  ```bash
+  source .env
+  ```
+
+- **Windows PowerShell:**
+  ```powershell
+  Get-Content .env | ForEach-Object {
+      if ($_ -match '^(\w+)=(.*)$') { $env:$matches[1] = $matches[2] }
+  }
+  ```
+
+**⚠️ Important:** `client_secret.json` and `.env` are **gitignored** and must never be committed. Each developer needs their own copy.
+
+---
 
 ```bash
 # 1. Clone the repository
