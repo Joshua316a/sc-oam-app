@@ -40,7 +40,9 @@ export function RefDbBackupRestoreControl({ isDarkTheme = true }: RefDbBackupRes
   const loadDatabases = async () => {
     try {
       const result = await listAllDatabases();
-      setDatabases(result || []);
+      // Handle both {databases: [...]} and [...] response formats
+      const dbs = Array.isArray(result) ? result : (result.databases || []);
+      setDatabases(dbs);
     } catch (err) {
       console.error('Failed to load databases:', err);
     }

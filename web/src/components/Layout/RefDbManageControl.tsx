@@ -65,10 +65,12 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
       ]);
       setAgents(agentRes.agents);
       setBuilds(buildRes.builds);
-      setAllDatabases(dbRes || []);
+      // Handle both {databases: [...]} and [...] response formats
+      setAllDatabases(Array.isArray(dbRes) ? dbRes : (dbRes.databases || []));
 
       // Sync openedDatabase with backend
-      const openDb = (dbRes || []).find((d: any) => d.loaded_at);
+      const dbs = Array.isArray(dbRes) ? dbRes : (dbRes.databases || []);
+      const openDb = dbs.find((d: any) => d.loaded_at);
       if (openDb) {
         setOpenedDatabase({ buildNumber: openDb.build_number, databaseName: openDb.database_name });
       } else {
