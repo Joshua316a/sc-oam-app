@@ -68,7 +68,7 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
       setAllDatabases(dbRes || []);
 
       // Sync openedDatabase with backend
-      const openDb = (dbRes || []).find((d: any) => d.loaded_at || d.enabled);
+      const openDb = (dbRes || []).find((d: any) => d.loaded_at);
       if (openDb) {
         setOpenedDatabase({ buildNumber: openDb.build_number, databaseName: openDb.database_name });
       } else {
@@ -190,21 +190,8 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
     setRequestMessage('Pause toggle requires agent selection in Create Database');
   };
 
-  // ── Determine which databases are "Enabled" ──
-  const tagGroups = new Map<string, ExtractionDatabaseInfo[]>();
-  allDatabases.forEach(db => {
-    const tag = db.database_tag || '';
-    if (!tagGroups.has(tag)) tagGroups.set(tag, []);
-    tagGroups.get(tag)!.push(db);
-  });
-  const enabledDbNames = new Set<string>();
-  tagGroups.forEach((dbs, tag) => {
-    const mostRecent = dbs.reduce((a, b) => (a.extracted_at ?? 0) > (b.extracted_at ?? 0) ? a : b);
-    if (mostRecent.database_name) enabledDbNames.add(mostRecent.database_name);
-  });
-
   const isDatabaseEnabled = (db: ExtractionDatabaseInfo): boolean => {
-    return enabledDbNames.has(db.database_name);
+    return Boolean(db.enabled);
   };
 
   // ── Derive filter options ──

@@ -1224,13 +1224,20 @@ async def load_extracted_database(build_number: int, database_name: str) -> Dict
                 detail=f"Database '{database_name}' not found for build {build_number}",
             )
 
-        # ── Disable all previously enabled databases (only one active at a time) ──
-        db.query(ExtractionDatabase).filter(
-            ExtractionDatabase.enabled == True  # noqa: E712
-        ).update({
-            ExtractionDatabase.enabled: False,
+        # ── Clear open state from ALL databases (only one can be open at a time) ──
+        # A disabled database could still be open if it was replaced while open,
+        # so we clear loaded_at from every database, not just enabled ones.
+        db.query(ExtractionDatabase).update({
             ExtractionDatabase.loaded_at: None,
             ExtractionDatabase.locked_by_agent_id: None,
+        })
+
+        # ── Disable all databases except the one being loaded ──
+        db.query(ExtractionDatabase).filter(
+            ExtractionDatabase.database_name != database_name,
+            ExtractionDatabase.build_number != build_number,
+        ).update({
+            ExtractionDatabase.enabled: False,
         })
 
         # ── Mark this database as enabled/open ──
@@ -2072,40 +2079,19 @@ async def register_extraction_database(
 
     db = _db_session()
     try:
-        # ── Check fingerprint: same tag → block re-extraction ──
+        # ── Same-tag replacement: mark old Disabled, new becomes Enabled ──
         existing = db.query(ExtractionDatabase).filter(ExtractionDatabase.database_tag == database_tag).first()
         if existing is not None:
-            existing_counts = existing.record_counts or {}
-            existing_raw = existing_counts.get("raw", 0)
-            if existing.build_number >= build_number:
-                # Allow re-extraction if the existing database has no records
-                # (indicating a previous failed/empty extraction).
-                if existing_raw > 0:
-                    return {
-                        "status": "blocked",
-                        "build_number": build_number,
-                        "database_tag": database_tag,
-                        "database_name": payload.database_name,
-                        "message": (
-                            f"Database tag '{database_tag}' already exists "
-                            f"(build {existing.build_number} >= {build_number}). "
-                            f"Re-extraction blocked."
-                        ),
-                    }
-                # Existing database is empty — delete it to allow re-extraction
-                print(f"   🗑️  Replacing empty existing database (id={existing.id}, raw={existing_raw}) for re-extraction")
-                db.delete(existing)
-                db.commit()
-            # Build number is newer — allow re-extraction (fall through)
-
-        # ── Enforce database count cap across ALL environments ──
-        total_dbs = db.query(ExtractionDatabase).count()
-        if total_dbs >= MAX_DATABASES:
-            # Prune oldest database by extracted_at to make room
-            oldest = db.query(ExtractionDatabase).order_by(ExtractionDatabase.extracted_at.asc()).first()
-            if oldest is not None:
-                db.delete(oldest)
-                db.commit()
+            # Mark the existing database as Disabled.
+            # Preserve its loaded_at state if it is currently open — an open
+            # replaced database stays open (but Disabled) until explicitly closed.
+            existing.enabled = False
+            db.add(existing)
+            db.commit()
+            print(
+                f"   🔄 Marked existing database '{existing.database_name}' "
+                f"(id={existing.id}) as Disabled for replacement by new extraction"
+            )
 
         # ── Register the new database ──
         # Determine is_read_only based on database_type

@@ -87,7 +87,7 @@ export function ReferenceDbControl({ isDarkTheme = true }: ReferenceDbControlPro
       setBuilds(buildRes.builds);
       setJobs(jobRes.jobs);
 
-      const openDb = dbRes?.find((d: any) => d.loaded_at || d.enabled);
+      const openDb = dbRes?.find((d: any) => d.loaded_at);
       if (openDb) {
         setOpenedDatabase({ buildNumber: openDb.build_number, databaseName: openDb.database_name });
       } else if (openedDatabase) {

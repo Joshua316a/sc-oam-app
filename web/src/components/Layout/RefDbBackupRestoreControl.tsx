@@ -52,7 +52,7 @@ export function RefDbBackupRestoreControl({ isDarkTheme = true }: RefDbBackupRes
     return `${bn}-${dn}`;
   };
 
-  const isOpen = (db: ExtractionDatabaseInfo): boolean => Boolean(db.loaded_at || (db as any).enabled);
+  const isOpen = (db: ExtractionDatabaseInfo): boolean => Boolean(db.loaded_at);
 
   const handleBackup = async (buildNumber: number, databaseName: string) => {
     setBackupLoading((prev) => ({ ...prev, [`${buildNumber}-${databaseName}`]: true }));
