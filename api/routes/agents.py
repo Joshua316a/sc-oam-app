@@ -662,6 +662,11 @@ class ExtractionJobInfo(BaseModel):
     databases_created: List[str] = Field(default_factory=list, description="Database paths created")
     record_counts: Dict[str, int] = Field(default_factory=dict, description="Records per category")
     pause_at_transition: bool = Field(False, description="Pause at each phase transition for this job")
+    phase_config: Optional[Dict[str, bool]] = Field(
+        None,
+        description="Phase configuration dict. Keys: 'phase_0_dcb', 'phase_1_metadata', 'phase_2_content'.",
+    )
+    completed_phases: List[str] = Field(default_factory=list, description="List of completed phase names")
 
 
 # ─── Agent Registration ──────────────────────────────────────────────
