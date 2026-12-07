@@ -1631,9 +1631,9 @@ class GameAgent(OAMBaseAgent):
 
     def _sync_phase_to_postgres(self, phase: str, status: str, progress: float,
                                 records_count: int, details: Dict[str, Any]) -> None:
-        """Sync phase completion to Core PostgreSQL extraction_jobs table.
+        """Report phase completion to Core backend via HTTP API.
 
-        Reports phase completion to the backend so the UI can show real-time
+        Reports phase completion to Core so the UI can show real-time
         extraction progress regardless of the pause flag. Stored in
         extraction_jobs.current_phase and extraction_jobs.progress fields.
 
@@ -1644,44 +1644,34 @@ class GameAgent(OAMBaseAgent):
             records_count: Number of records processed in this phase
             details: Additional phase details dict
         """
-        pg_conn = self._get_pg_conn()
-        if pg_conn is None:
+        if not self._current_extraction_job_id:
+            self.logger.warning(
+                "Cannot sync phase %s: no current_extraction_job_id set",
+                phase,
+                extra={"agent_id": self.agent_id},
+            )
             return
 
-        pg_cur = pg_conn.cursor()
-
         try:
-            pg_cur.execute(
-                pg_sql.SQL(
-                    "UPDATE {}.extraction_jobs SET "
-                    "current_phase = %s, progress = %s, "
-                    "record_counts = COALESCE(record_counts, '{}'::jsonb) || %s::jsonb, "
-                    "updated_at = NOW() "
-                    "WHERE job_id = %s"
-                ).format(
-                    pg_sql.Identifier(self.db_schema) if self.db_schema else pg_sql.Identifier("public")
-                ),
-                (
-                    phase,
-                    round(progress, 1),
-                    json.dumps({"phase": phase, "status": status, "records_count": records_count, "details": details}),
-                    self._current_extraction_job_id,
-                ),
-            )
-            pg_conn.commit()
+            self._post_json(f"/agents/jobs/{self._current_extraction_job_id}/status", {
+                "status": status,
+                "progress": round(progress, 1),
+                "current_phase": phase,
+                "record_counts": {
+                    "phase": phase,
+                    "status": status,
+                    "records_count": records_count,
+                    "details": details,
+                },
+            })
             self.logger.info(
-                "Synced phase %s (%s) to PostgreSQL extraction_jobs",
+                "Reported phase %s (%s) to Core via HTTP API",
                 phase, status,
-                extra={"agent_id": self.agent_id, "db_schema": self.db_schema},
+                extra={"agent_id": self.agent_id},
             )
-
         except Exception as exc:
-            try:
-                pg_conn.rollback()
-            except Exception:
-                pass
             self.logger.warning(
-                "Phase PostgreSQL sync failed: %s", exc,
+                "Failed to report phase %s to Core: %s", phase, exc,
                 extra={"agent_id": self.agent_id},
             )
 
