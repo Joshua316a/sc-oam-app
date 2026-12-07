@@ -1109,6 +1109,14 @@ class GameAgent(OAMBaseAgent):
             # Store current job_id for phase sync callback
             self._current_extraction_job_id = job_id
 
+            # Extract phase configuration from job (default: metadata-only extraction)
+            job_phase_config = job.get("phase_config") or {
+                "phase_0_dcb": True,
+                "phase_1_metadata": True,
+                "phase_2_content": False,
+            }
+            job_completed_phases = job.get("completed_phases") or []
+
             result = run_extraction_pipeline(
                 input_folder=env_path,
                 output_db_path=output_db_path,
@@ -1117,7 +1125,8 @@ class GameAgent(OAMBaseAgent):
                 max_records=0,
                 state_dir=output_db_path.parent,
                 section_yield_sleep=0.05,
-                parse_content=False,           # Skip slow Phase 2 content parsing — metadata extraction is the priority
+                phase_config=job_phase_config,
+                completed_phases=job_completed_phases,
                 pause_at_transition=effective_pause_at_transition,
                 pause_check_callback=self._check_pause_requested,
                 progress_callback=report_progress,

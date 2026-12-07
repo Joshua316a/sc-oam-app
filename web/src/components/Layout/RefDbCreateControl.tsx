@@ -42,6 +42,12 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const [isRequesting, setIsRequesting] = useState(false);
   const [requestMessage, setRequestMessage] = useState<string>('');
   const [requestError, setRequestError] = useState<string>('');
+  const [phaseConfig, setPhaseConfig] = useState<{ phase_0_dcb?: boolean; phase_1_metadata?: boolean; phase_2_content?: boolean }>({
+    phase_0_dcb: true,
+    phase_1_metadata: true,
+    phase_2_content: false,
+  });
+  const [resumeFromCompleted, setResumeFromCompleted] = useState(false);
 
   useEffect(() => {
     loadAllData();
@@ -110,10 +116,12 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     setRequestMessage('');
     setRequestError('');
     const payload = {
-      environment: env,
-      build_number: buildNumber || undefined,
-      force: false,
-    };
+        environment: env,
+        build_number: buildNumber || undefined,
+        force: false,
+        phaseConfig,
+        resume_from_completed: resumeFromCompleted,
+      };
     try {
       const result = await requestExtraction(selectedAgent, payload);
       setRequestMessage(result.message || 'Extraction requested');
@@ -273,6 +281,59 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
             </button>
           </div>
         )}
+        {/* Phase Configuration */}
+        <div style={{ flex: 1, minWidth: '240px' }}>
+          <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
+            Phases to Extract
+          </div>
+          <div style={{ padding: '0.4rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.375rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={phaseConfig.phase_0_dcb ?? true}
+                onChange={(e) => setPhaseConfig({ ...phaseConfig, phase_0_dcb: e.target.checked })}
+                style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+              />
+              <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 0: DCB Parsing</span>
+              <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phases 1 & 2)</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={phaseConfig.phase_1_metadata ?? true}
+                onChange={(e) => setPhaseConfig({ ...phaseConfig, phase_1_metadata: e.target.checked })}
+                style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+              />
+              <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 1: File Metadata</span>
+              <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phase 2)</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={phaseConfig.phase_2_content ?? false}
+                onChange={(e) => setPhaseConfig({ ...phaseConfig, phase_2_content: e.target.checked })}
+                style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+              />
+              <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 2: Content Parsing</span>
+              <span style={{ fontSize: '0.6rem', color: textMuted }}>(XML/socpak content, slower)</span>
+            </div>
+          </div>
+        </div>
+        {/* Resume from Completed */}
+        <div style={{ minWidth: '120px', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+          <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
+            Resume Behavior
+          </div>
+          <input
+            type="checkbox"
+            checked={resumeFromCompleted}
+            onChange={() => setResumeFromCompleted(!resumeFromCompleted)}
+            style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+          />
+          <span style={{ fontSize: '0.7rem', color: textMuted }}>
+            Resume from completed phases (skip already-completed phases)
+          </span>
+        </div>
         <div style={{ minWidth: '110px' }}>
           <button
             onClick={() => handleExtractNow(selectedEnvironment, selectedBuild)}

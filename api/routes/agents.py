@@ -627,6 +627,19 @@ class ExtractionJobRequest(BaseModel):
     build_number: Optional[int] = Field(None, description="Specific build number (optional, auto-resolved if omitted)")
     force: bool = Field(False, description="Force extraction even if cooldown hasn't elapsed")
     pause_at_transition: Optional[bool] = Field(None, description="Pause at each phase transition for this extraction only (overrides agent config)")
+    # Phase configuration: which phases to run. Order is enforced: phase_0_dcb -> phase_1_metadata -> phase_2_content.
+    # If not specified, defaults to phase_0_dcb + phase_1_metadata (metadata-only extraction).
+    phase_config: Optional[Dict[str, bool]] = Field(
+        None,
+        description="Phase configuration dict. Keys: 'phase_0_dcb', 'phase_1_metadata', 'phase_2_content'. "
+                    "If omitted, defaults to phase_0_dcb + phase_1_metadata. "
+                    "Phase 2 requires phase_0_dcb and phase_1_metadata.",
+    )
+    # Restart mode: if True, skip phases already completed in a previous run of this job
+    resume_from_completed: bool = Field(
+        False,
+        description="If True, skip phases already marked completed in a previous run of this job.",
+    )
 
 
 class ExtractionJobInfo(BaseModel):
@@ -2297,6 +2310,59 @@ async def request_extraction(
     """Request extraction on a specific agent."""
     import uuid
 
+    # ── Phase configuration validation and defaults ──
+    # Default phase config: phase_0_dcb + phase_1_metadata (metadata-only)
+    DEFAULT_PHASE_CONFIG = {
+        "phase_0_dcb": True,
+        "phase_1_metadata": True,
+        "phase_2_content": False,
+    }
+    phase_config = payload.phase_config if payload.phase_config is not None else dict(DEFAULT_PHASE_CONFIG)
+
+    # Validate ordering: phase_2_content requires phase_0_dcb AND phase_1_metadata
+    if phase_config.get("phase_2_content", False):
+        if not phase_config.get("phase_0_dcb", False):
+            raise HTTPException(
+                status_code=400,
+                detail="phase_2_content requires phase_0_dcb to be enabled",
+            )
+        if not phase_config.get("phase_1_metadata", False):
+            raise HTTPException(
+                status_code=400,
+                detail="phase_2_content requires phase_1_metadata to be enabled",
+            )
+
+    # Determine completed phases for restart logic
+    completed_phases: list = []
+    if payload.resume_from_completed:
+        # Look for the most recent job for this agent+environment+build to find completed phases
+        try:
+            existing_db = _db_session()
+            try:
+                latest_job = (
+                    existing_db.query(ExtractionJob)
+                    .filter(
+                        ExtractionJob.agent_id == agent_id,
+                        ExtractionJob.environment == payload.environment,
+                        ExtractionJob.build_number == build_number,
+                    )
+                    .order_by(ExtractionJob.requested_at.desc())
+                    .first()
+                )
+                if latest_job and latest_job.completed_phases:
+                    completed_phases = json.loads(latest_job.completed_phases)
+            finally:
+                existing_db.close()
+        except Exception:
+            # If we can't read previous jobs, start fresh
+            completed_phases = []
+    else:
+        # Fresh start: no phases completed yet
+        completed_phases = []
+
+    # If resuming, validate that we don't request a phase that wasn't previously completed
+    # (ordering already validated above)
+
     with _agents_lock:
         agent = _agents.get(agent_id)
     if not agent:
@@ -2342,12 +2408,16 @@ async def request_extraction(
             files_processed=0,
             total_files=0,
             pause_at_transition=payload.pause_at_transition if payload.pause_at_transition is not None else False,
+            phase_config=json.dumps(phase_config),
+            completed_phases=json.dumps(completed_phases),
         )
         db.add(db_job)
         db.commit()
         db.refresh(db_job)
         # Also set it on the Pydantic model for the response
         job.pause_at_transition = db_job.pause_at_transition
+        job.phase_config = phase_config
+        job.completed_phases = completed_phases
     finally:
         db.close()
 
@@ -2358,6 +2428,8 @@ async def request_extraction(
         "environment": payload.environment,
         "build_number": build_number,
         "pause_at_transition": job.pause_at_transition,
+        "phase_config": phase_config,
+        "completed_phases": completed_phases,
         "message": f"Extraction job {job_id} created for agent {agent_id} on {payload.environment}",
     }
 

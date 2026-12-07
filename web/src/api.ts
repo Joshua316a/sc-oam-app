@@ -103,6 +103,16 @@ export interface ExtractionJobRequest {
   environment: string;
   build_number?: number;
   force?: boolean;
+  pause_at_transition?: boolean;
+  // Phase configuration: which phases to run. Order is enforced: phase_0_dcb -> phase_1_metadata -> phase_2_content.
+  // If not specified, defaults to phase_0_dcb + phase_1_metadata.
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  // Restart mode: if True, skip phases already completed in a previous run of this job
+  resume_from_completed?: boolean;
 }
 
 export interface ExtractionJobInfo {
@@ -124,6 +134,12 @@ export interface ExtractionJobInfo {
   databases_created: string[];
   record_counts: Record<string, number>;
   phase_status?: ExtractionPhaseStatus[];
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  completed_phases?: string[];
 }
 
 export interface ExtractionJobList {

@@ -641,6 +641,8 @@ def run_extraction_pipeline(
     phase_complete_callback: Optional[callable] = None,
     db_session_factory: Optional[callable] = None,  # PostgreSQL session factory
     job_id: Optional[str] = None,  # Job ID for extraction partitioning
+    phase_config: Optional[Dict[str, bool]] = None,  # Which phases to run: {"phase_0_dcb": true, "phase_1_metadata": true, "phase_2_content": false}
+    completed_phases: Optional[list] = None,  # Phases already completed in a previous run
 ) -> Dict[str, str]:
     """Run the full OAMv2 extraction pipeline with sectioned processing, caching, and streaming.
 
@@ -652,6 +654,11 @@ def run_extraction_pipeline(
     into SQLite with no intermediate list (OOM-safe).
 
     Phase 2: Content parsing for XML/socpak files (optional).
+
+    PHASE CONFIGURATION:
+    - phase_config controls which phases run. If omitted, defaults to phase_0_dcb + phase_1_metadata.
+    - Phase ordering is enforced: phase_2_content requires phase_0_dcb AND phase_1_metadata.
+    - phase_2_content cannot run without phase_0_dcb and phase_1_metadata first.
 
     SECTIONED PROCESSING:
     - Each .p4k file is processed as an individual section
@@ -684,6 +691,10 @@ def run_extraction_pipeline(
         parse_dcb: Whether to parse Game2.dcb from within Data.p4k (Phase 0)
         dcb_sync_callback: Callback to sync DCB records to PostgreSQL
         phase_complete_callback: Callback to report phase completion to backend
+        db_session_factory: Optional[callable] = None,  # PostgreSQL session factory
+        job_id: Optional[str] = None,  # Job ID for extraction partitioning
+        phase_config: Optional[Dict[str, bool]] = None — which phases to run (default: phase_0_dcb + phase_1_metadata)
+        completed_phases: Optional[list] = None — phases already completed (for restart/resume)
 
     Returns:
         Dict with status, counts, and database paths
@@ -691,7 +702,30 @@ def run_extraction_pipeline(
     import sqlite3
     import os
 
-    # ① Step 1: Discover .p4k files
+    # ── Phase configuration validation and defaults ──
+    DEFAULT_PHASE_CONFIG = {
+        "phase_0_dcb": True,
+        "phase_1_metadata": True,
+        "phase_2_content": False,
+    }
+    phase_config = phase_config if phase_config is not None else dict(DEFAULT_PHASE_CONFIG)
+
+    # Validate ordering: phase_2_content requires phase_0_dcb AND phase_1_metadata
+    if phase_config.get("phase_2_content", False):
+        if not phase_config.get("phase_0_dcb", False):
+            raise ValueError("phase_2_content requires phase_0_dcb to be enabled")
+        if not phase_config.get("phase_1_metadata", False):
+            raise ValueError("phase_2_content requires phase_1_metadata to be enabled")
+
+    # Determine which phases are enabled
+    phase_0_enabled = phase_config.get("phase_0_dcb", False)
+    phase_1_enabled = phase_config.get("phase_1_metadata", False)
+    phase_2_enabled = phase_config.get("phase_2_content", False)
+
+    # Build set of already-completed phases (cache + passed-in)
+    completed_phases: Set[str] = set(completed_phases or [])
+
+    # ── Step 1: Discover .p4k files
     all_p4k_files = sorted(input_folder.rglob("*.p4k"))
 
     if max_files > 0:
@@ -712,11 +746,6 @@ def run_extraction_pipeline(
     processed_cache: Set[str] = set()
     for fp in state.get("processed_files", {}):
         processed_cache.add(fp)
-
-    # Build set of already-completed phases (cache)
-    completed_phases: Set[str] = set()
-    for phase in state.get("completed_phases", []):
-        completed_phases.add(phase)
 
     # When overwrite=True, clear processed cache so all files are re-processed
     if overwrite:
@@ -740,6 +769,10 @@ def run_extraction_pipeline(
     if completed_phases:
         print(f"✅ Already completed phases: {', '.join(sorted(completed_phases))}")
 
+    # Report which phases are enabled/disabled
+    enabled_phases = [p for p in ["phase_0_dcb", "phase_1_metadata", "phase_2_content"] if phase_config.get(p, False)]
+    print(f"📋 Enabled phases: {', '.join(enabled_phases)}")
+
     if not remaining_files:
         return {
             "status": "success",
@@ -761,7 +794,7 @@ def run_extraction_pipeline(
     dcb_obj = None
     phase_0_complete = "phase_0_dcb" in completed_phases
 
-    if parse_dcb and not phase_0_complete:
+    if phase_0_enabled and parse_dcb and not phase_0_complete:
         dcb_found = False
         for p4k_file in p4k_files:
             try:
@@ -912,7 +945,8 @@ def run_extraction_pipeline(
                 if progress_callback:
                     progress_callback(round(overall_pct, 1), str(p4k_file.name))
 
-            if parse_content and HAS_SCDATATOOLS:
+            # ── Phase 1: File Metadata Extraction ──
+            if phase_1_enabled and "phase_1_metadata" not in completed_phases:
                 # Stream metadata directly into SQLite with intra-file progress
                 files_start = total_metadata
                 inserted = parse_p4k_archive_streaming(
@@ -926,7 +960,6 @@ def run_extraction_pipeline(
 
                 # Record Phase 1 status (file metadata extraction complete)
                 _record_phase_status(
-                    
                     phase_name="phase_1_metadata",
                     section_file=str(p4k_file.name),
                     records_count=inserted,
@@ -938,96 +971,105 @@ def run_extraction_pipeline(
                     },
                 )
 
-                # Phase 2: content parsing (re-opens p4k for content reads)
-                content_count = 0
-                with P4KFile(p4k_file) as p4k:
-                    for member in p4k.filelist:
-                        if content_count >= max_content_files:
-                            break
-                        if member.is_dir():
-                            continue
+            # ── Phase 2: Content Parsing ──
+            if phase_2_enabled and "phase_2_content" not in completed_phases:
+                # Requires Phase 0 and Phase 1 to be completed first
+                if "phase_0_dcb" not in completed_phases or "phase_1_metadata" not in completed_phases:
+                    print(
+                        f"   ⚠️  Phase 2 content parsing skipped for {p4k_file.name}: "
+                        f"Phase 0 (DCB) or Phase 1 (metadata) not yet completed",
+                        flush=True,
+                    )
+                else:
+                    content_count = 0
+                    with P4KFile(p4k_file) as p4k:
+                        for member in p4k.filelist:
+                            if content_count >= max_content_files:
+                                break
+                            if member.is_dir():
+                                continue
 
-                        fp = member.filename.lower()
-                        if fp.endswith(".xml"):
-                            parsed = parse_xml_content(p4k_file, member)
-                            if parsed and db_session_factory:
-                                try:
-                                    db = db_session_factory()
-                                    db_entry = ParsedContent(
-                                        file_path=parsed.get("file_path", ""),
-                                        content_type=parsed.get("content_type", "unknown"),
-                                        root_tag=parsed.get("root_tag", ""),
-                                        element_count=parsed.get("element_count", 0),
-                                        content_length=parsed.get("content_length", 0),
-                                        parse_error=parsed.get("parse_error", None),
-                                        extracted_fields=parsed.get("extracted_fields", {}),
-                                    )
-                                    db.add(db_entry)
-                                    db.commit()
-                                    db.close()
-                                except Exception:
-                                    pass
-                                content_count += 1
-                        elif fp.endswith(".socpak"):
-                            parsed = parse_socpak_content(p4k_file, member)
-                            if parsed and db_session_factory:
-                                try:
-                                    db = db_session_factory()
-                                    db_entry = ParsedContent(
-                                        file_path=parsed.get("file_path", ""),
-                                        content_type=parsed.get("content_type", "unknown"),
-                                        root_tag=parsed.get("root_tag", ""),
-                                        element_count=parsed.get("element_count", 0),
-                                        content_length=parsed.get("content_length", 0),
-                                        parse_error=parsed.get("parse_error", None),
-                                        extracted_fields=parsed.get("extracted_fields", {}),
-                                    )
-                                    db.add(db_entry)
-                                    db.commit()
-                                    db.close()
-                                except Exception:
-                                    pass
-                                content_count += 1
+                            fp = member.filename.lower()
+                            if fp.endswith(".xml"):
+                                parsed = parse_xml_content(p4k_file, member)
+                                if parsed and db_session_factory:
+                                    try:
+                                        db = db_session_factory()
+                                        db_entry = ParsedContent(
+                                            file_path=parsed.get("file_path", ""),
+                                            content_type=parsed.get("content_type", "unknown"),
+                                            root_tag=parsed.get("root_tag", ""),
+                                            element_count=parsed.get("element_count", 0),
+                                            content_length=parsed.get("content_length", 0),
+                                            parse_error=parsed.get("parse_error", None),
+                                            extracted_fields=parsed.get("extracted_fields", {}),
+                                        )
+                                        db.add(db_entry)
+                                        db.commit()
+                                        db.close()
+                                    except Exception:
+                                        pass
+                                    content_count += 1
+                            elif fp.endswith(".socpak"):
+                                parsed = parse_socpak_content(p4k_file, member)
+                                if parsed and db_session_factory:
+                                    try:
+                                        db = db_session_factory()
+                                        db_entry = ParsedContent(
+                                            file_path=parsed.get("file_path", ""),
+                                            content_type=parsed.get("content_type", "unknown"),
+                                            root_tag=parsed.get("root_tag", ""),
+                                            element_count=parsed.get("element_count", 0),
+                                            content_length=parsed.get("content_length", 0),
+                                            parse_error=parsed.get("parse_error", None),
+                                            extracted_fields=parsed.get("extracted_fields", {}),
+                                        )
+                                        db.add(db_entry)
+                                        db.commit()
+                                        db.close()
+                                    except Exception:
+                                        pass
+                                    content_count += 1
 
-                total_content += content_count
+                    total_content += content_count
 
-                # Record Phase 2 status (content parsing complete)
-                _record_phase_status(
-                    
-                    phase_name="phase_2_content",
-                    section_file=str(p4k_file.name),
-                    records_count=content_count,
-                    status="completed",
-                    details={
-                        "p4k_file": str(p4k_file),
-                        "phase": "content_parsing",
-                        "content_files_parsed": content_count,
-                    },
-                )
-            else:
-                inserted = parse_p4k_archive_streaming(
-                    p4k_file,
-                    db_session_factory=db_session_factory,
-                    commit_every=commit_every,
-                    record_progress_callback=record_progress,
-                    job_id=job_id,
-                )
-                total_metadata += inserted
+                    # Record Phase 2 status (content parsing complete)
+                    _record_phase_status(
+                        phase_name="phase_2_content",
+                        section_file=str(p4k_file.name),
+                        records_count=content_count,
+                        status="completed",
+                        details={
+                            "p4k_file": str(p4k_file),
+                            "phase": "content_parsing",
+                            "content_files_parsed": content_count,
+                        },
+                    )
+            elif not phase_2_enabled:
+                # Phase 2 not enabled - run Phase 1 metadata-only parsing
+                if phase_1_enabled and "phase_1_metadata" not in completed_phases:
+                    inserted = parse_p4k_archive_streaming(
+                        p4k_file,
+                        db_session_factory=db_session_factory,
+                        commit_every=commit_every,
+                        record_progress_callback=record_progress,
+                        job_id=job_id,
+                    )
+                    total_metadata += inserted
 
-                # Record Phase 1 status (file metadata extraction complete, no content parsing)
-                _record_phase_status(
-                    
-                    phase_name="phase_1_metadata",
-                    section_file=str(p4k_file.name),
-                    records_count=inserted,
-                    status="completed",
-                    details={
-                        "p4k_file": str(p4k_file),
-                        "phase": "file_metadata_extraction",
-                        "records_inserted": inserted,
-                        "content_parsing_skipped": True,
-                    },
-                )
+                    # Record Phase 1 status (file metadata extraction complete, no content parsing)
+                    _record_phase_status(
+                        phase_name="phase_1_metadata",
+                        section_file=str(p4k_file.name),
+                        records_count=inserted,
+                        status="completed",
+                        details={
+                            "p4k_file": str(p4k_file),
+                            "phase": "file_metadata_extraction",
+                            "records_inserted": inserted,
+                            "content_parsing_skipped": True,
+                        },
+                    )
 
             # Commit after each section (file) — crash-safe boundary
 
