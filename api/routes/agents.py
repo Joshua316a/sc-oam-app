@@ -2103,46 +2103,83 @@ async def register_extraction_database(
 
     db = _db_session()
     try:
-        # ── Same-tag replacement: mark old Disabled, new becomes Enabled ──
-        existing = db.query(ExtractionDatabase).filter(ExtractionDatabase.database_tag == database_tag).first()
-        if existing is not None:
-            # Mark the existing database as Disabled.
-            # Preserve its loaded_at state if it is currently open — an open
-            # replaced database stays open (but Disabled) until explicitly closed.
-            existing.enabled = False
-            db.add(existing)
+        # ── Same-tag replacement: mark ALL old Disabled, new becomes Enabled ──
+        # All database categories (raw_entries, parsed_content, oam_records)
+        # share the same database_tag, so disable ALL existing ones — not just
+        # the first — to prevent duplicates from appearing as Enabled.
+        existing_dbs = db.query(ExtractionDatabase).filter(
+            ExtractionDatabase.database_tag == database_tag
+        ).all()
+        if existing_dbs:
+            for existing in existing_dbs:
+                if existing.loaded_at:
+                    # Database is currently open — mark Disabled but keep it
+                    # until explicitly closed. It will no longer be the
+                    # active/Enabled database for this tag.
+                    existing.enabled = False
+                    db.add(existing)
+                    print(
+                        f"   🔄 Marked existing database '{existing.database_name}' "
+                        f"(id={existing.id}) as Disabled (still open) for replacement"
+                    )
+                else:
+                    # Not open — delete to prevent duplicate accumulation
+                    db.delete(existing)
+                    print(
+                        f"   🗑️  Deleted existing database '{existing.database_name}' "
+                        f"(id={existing.id}) — not open, replaced by new extraction"
+                    )
             db.commit()
-            print(
-                f"   🔄 Marked existing database '{existing.database_name}' "
-                f"(id={existing.id}) as Disabled for replacement by new extraction"
-            )
 
         # ── Register the new database ──
-        # Determine is_read_only based on database_type
-        database_type = payload.database_type or "reference"
-        is_read_only = database_type == "reference"
+        # Check if an Enabled database with the same tag AND name already exists.
+        # All 3 categories (raw_entries, parsed_content, oam_records) share the
+        # same tag and database_name, so avoid creating duplicate rows.
+        existing_enabled = db.query(ExtractionDatabase).filter(
+            ExtractionDatabase.database_tag == database_tag,
+            ExtractionDatabase.database_name == payload.database_name,
+            ExtractionDatabase.enabled == True,  # noqa: E712
+        ).first()
 
-        db_row = ExtractionDatabase(
-            build_number=build_number,
-            database_path=payload.database_path,
-            database_name=payload.database_name,
-            environment=build.environment,
-            release_version=release_version,
-            release_date=build.release_date,
-            database_tag=database_tag,
-            job_id=payload.job_id,
-            extracted_by=payload.agent_id or "unknown",
-            record_counts=payload.record_counts or {},
-            file_size_bytes=payload.file_size_bytes,
-            phase_status=payload.phase_status,
-            database_type=database_type,
-            is_read_only=is_read_only,
-            enabled=True,
-            locked_by_agent_id=None,
-        )
-        db.add(db_row)
-        db.commit()
-        db.refresh(db_row)
+        if existing_enabled:
+            # Update the existing Enabled database with new record counts
+            existing_enabled.record_counts = payload.record_counts or {}
+            existing_enabled.file_size_bytes = payload.file_size_bytes
+            existing_enabled.phase_status = payload.phase_status
+            existing_enabled.extracted_at = payload.extracted_at if hasattr(payload, 'extracted_at') else existing_enabled.extracted_at
+            db.add(existing_enabled)
+            db.commit()
+            db.refresh(existing_enabled)
+            print(
+                f"   🔄 Updated existing database '{payload.database_name}' "
+                f"(id={existing_enabled.id}) with new record counts"
+            )
+        else:
+            # No existing Enabled database with this tag+name — create new one
+            database_type = payload.database_type or "reference"
+            is_read_only = database_type == "reference"
+
+            db_row = ExtractionDatabase(
+                build_number=build_number,
+                database_path=payload.database_path,
+                database_name=payload.database_name,
+                environment=build.environment,
+                release_version=release_version,
+                release_date=build.release_date,
+                database_tag=database_tag,
+                job_id=payload.job_id,
+                extracted_by=payload.agent_id or "unknown",
+                record_counts=payload.record_counts or {},
+                file_size_bytes=payload.file_size_bytes,
+                phase_status=payload.phase_status,
+                database_type=database_type,
+                is_read_only=is_read_only,
+                enabled=True,
+                locked_by_agent_id=None,
+            )
+            db.add(db_row)
+            db.commit()
+            db.refresh(db_row)
     finally:
         db.close()
 
@@ -2155,6 +2192,90 @@ async def register_extraction_database(
         "database_name": payload.database_name,
         "message": f"Extraction database registered for build {build_number} ({database_tag})",
     }
+
+
+@router.post(
+    "/databases/cleanup-duplicates",
+    response_model=Dict[str, Any],
+    summary="Clean up duplicate extracted databases",
+    description="""
+    Removes all Disabled databases except the most recent Enabled one per
+    database_tag. This cleans up duplicate registrations that may have been
+    created before the deduplication fix was applied.
+
+    For each unique database_tag, keeps only the most recent Enabled database
+    (highest extracted_at) and deletes all Disabled ones.
+    """,
+)
+async def cleanup_duplicate_databases() -> Dict[str, Any]:
+    """Delete all Disabled databases and duplicate Enabled databases per tag+name.
+
+    For each unique (database_tag, database_name) combination, keeps only the
+    most recent Enabled database (highest extracted_at) and deletes:
+    - All Disabled databases with the same tag+name
+    - All but the most recent Enabled database with the same tag+name
+    """
+    db = _db_session()
+    try:
+        # Get all distinct (tag, database_name) combinations
+        tag_name_pairs = (
+            db.query(ExtractionDatabase.database_tag, ExtractionDatabase.database_name)
+            .distinct()
+            .all()
+        )
+        deleted_count = 0
+        kept_count = 0
+
+        for tag, name in tag_name_pairs:
+            # Find the most recent Enabled database for this tag+name
+            latest_enabled = (
+                db.query(ExtractionDatabase)
+                .filter(
+                    ExtractionDatabase.database_tag == tag,
+                    ExtractionDatabase.database_name == name,
+                    ExtractionDatabase.enabled == True,  # noqa: E712
+                )
+                .order_by(ExtractionDatabase.extracted_at.desc())
+                .first()
+            )
+
+            if latest_enabled:
+                kept_count += 1
+                # Delete all Disabled databases with this tag+name
+                deleted_disabled = (
+                    db.query(ExtractionDatabase)
+                    .filter(
+                        ExtractionDatabase.database_tag == tag,
+                        ExtractionDatabase.database_name == name,
+                        ExtractionDatabase.enabled == False,  # noqa: E712
+                    )
+                    .delete(synchronize_session=False)
+                )
+                deleted_count += deleted_disabled
+
+                # Delete all but the most recent Enabled database with this tag+name
+                deleted_enabled = (
+                    db.query(ExtractionDatabase)
+                    .filter(
+                        ExtractionDatabase.database_tag == tag,
+                        ExtractionDatabase.database_name == name,
+                        ExtractionDatabase.enabled == True,  # noqa: E712
+                        ExtractionDatabase.id != latest_enabled.id,
+                    )
+                    .delete(synchronize_session=False)
+                )
+                deleted_count += deleted_enabled
+
+        db.commit()
+        return {
+            "status": "cleaned",
+            "tag_name_pairs_processed": len(tag_name_pairs),
+            "enabled_kept": kept_count,
+            "deleted": deleted_count,
+            "message": f"Cleaned up {deleted_count} duplicate database(s), kept {kept_count} enabled database(s)",
+        }
+    finally:
+        db.close()
 
 
 # ─── Extraction Job Endpoints (Control Pane) ────────────────────────────
