@@ -96,6 +96,7 @@ export interface ExtractionDatabaseInfo {
   phase_status?: ExtractionPhaseStatus[];
   database_tag?: string;
   job_id?: string;
+  enabled?: boolean;
 }
 
 export interface ExtractionJobRequest {

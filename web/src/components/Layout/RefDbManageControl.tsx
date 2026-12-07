@@ -12,6 +12,14 @@ import {
   deleteDatabase,
 } from '../../api';
 import { getThemeColors } from '../../theme';
+import {
+  filterDatabases,
+  getUniqueReleaseVersions,
+  getUniqueEnvironments,
+  getEnabledDatabases,
+  getEnabledColor,
+  getEnabledLabel,
+} from '../../utils/databaseGrouping';
 
 interface RefDbManageControlProps {
   isDarkTheme?: boolean;
@@ -24,16 +32,14 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
   const textPrimary = themeColors.textPrimary;
   const textMuted = themeColors.textMuted;
   const errorColor = themeColors.error;
-  const pendingColor = themeColors.pending;
 
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [builds, setBuilds] = useState<GameBuildInfo[]>([]);
-  const [databases, setDatabases] = useState<ExtractionDatabaseInfo[]>([]);
   const [allDatabases, setAllDatabases] = useState<ExtractionDatabaseInfo[]>([]);
+  const [databases, setDatabases] = useState<ExtractionDatabaseInfo[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<string>('');
   const [selectedEnvironment, setSelectedEnvironment] = useState<string>('');
   const [selectedBuild, setSelectedBuild] = useState<number | null>(null);
-  const [selectedBuildRelease, setSelectedBuildRelease] = useState<string>('');
   const [pauseEnabled, setPauseEnabled] = useState(false);
   const [openedDatabase, setOpenedDatabase] = useState<{ buildNumber: number; databaseName: string } | null>(null);
   const [deletingDatabase, setDeletingDatabase] = useState<{ buildNumber: number; databaseName: string } | null>(null);
@@ -41,7 +47,8 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
   const [loading, setLoading] = useState(false);
   const [requestMessage, setRequestMessage] = useState<string>('');
   const [requestError, setRequestError] = useState<string>('');
-  const [configLoading, setConfigLoading] = useState(false);
+  const [releaseFilter, setReleaseFilter] = useState<string>('');
+  const [environmentFilter, setEnvironmentFilter] = useState<string>('');
 
   useEffect(() => {
     loadAllData();
@@ -49,7 +56,6 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
 
   const prevOpenedDb = useRef(openedDatabase);
   useEffect(() => {
-    // Re-fetch data when a database is closed (openedDatabase goes from non-null to null)
     if (prevOpenedDb.current !== null && openedDatabase === null) {
       loadAllData();
     }
@@ -65,11 +71,10 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
       ]);
       setAgents(agentRes.agents);
       setBuilds(buildRes.builds);
-      // Handle both {databases: [...]} and [...] response formats
-      setAllDatabases(Array.isArray(dbRes) ? dbRes : (dbRes.databases || []));
+      const dbs = Array.isArray(dbRes) ? dbRes : [];
+      setAllDatabases(dbs);
+      refreshFilteredDatabases(dbs);
 
-      // Sync openedDatabase with backend
-      const dbs = Array.isArray(dbRes) ? dbRes : (dbRes.databases || []);
       const openDb = dbs.find((d: any) => d.loaded_at);
       if (openDb) {
         setOpenedDatabase({ buildNumber: openDb.build_number, databaseName: openDb.database_name });
@@ -104,29 +109,19 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
     return openedDatabase.buildNumber === db.build_number && openedDatabase.databaseName === db.database_name;
   };
 
+  // Filter to enabled databases only, then apply release/environment filters
+  const refreshFilteredDatabases = (dbs: ExtractionDatabaseInfo[]) => {
+    const enabled = dbs.filter((db) => db.enabled);
+    const filtered = filterDatabases(enabled, {
+      release_version: releaseFilter || undefined,
+      environment: environmentFilter || undefined,
+    });
+    setDatabases(filtered);
+  };
+
   useEffect(() => {
-    loadDatabases();
-  }, [selectedAgent, selectedEnvironment, selectedBuild]);
-
-  const loadDatabases = async () => {
-    setLoading(true);
-    try {
-      const all = await listAllDatabases();
-      setAllDatabases(all);
-      setDatabases(all.filter(db => matchesFilters(db, selectedAgent, selectedEnvironment, selectedBuild)));
-    } catch (err) {
-      console.error('Failed to load databases:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const matchesFilters = (db: ExtractionDatabaseInfo, agent: string, env: string, build: number | null) => {
-    if (agent && db.extracted_by !== agent) return false;
-    if (env && db.environment !== env) return false;
-    if (build && db.build_number !== build) return false;
-    return true;
-  };
+    refreshFilteredDatabases(allDatabases);
+  }, [allDatabases, releaseFilter, environmentFilter]);
 
   const handleOpenDatabase = async (dbName: string, buildNumber: number | null, environment: string) => {
     if (!buildNumber || !environment) return;
@@ -187,53 +182,25 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
     );
   };
 
+  // Derive unique filter options from ALL databases
+  const uniqueReleaseVersions = getUniqueReleaseVersions(allDatabases);
+  const uniqueEnvironments = getUniqueEnvironments(allDatabases);
+
   const handleTogglePause = async () => {
-    // Placeholder - pause toggle requires agent config which is managed per-agent
     setRequestMessage('Pause toggle requires agent selection in Create Database');
   };
-
-  const isDatabaseEnabled = (db: ExtractionDatabaseInfo): boolean => {
-    return Boolean(db.enabled);
-  };
-
-  // ── Derive filter options ──
-  // ALL options come from ALL databases (no cross-filtering)
-  const uniqueAgents = Array.from(
-    new Set(allDatabases.map(db => db.extracted_by).filter(Boolean))
-  );
-
-  const uniqueEnvironments = Array.from(
-    new Set(allDatabases.map(db => db.environment).filter(Boolean))
-  );
-
-  const buildMap = new Map();
-  allDatabases.forEach(db => {
-    if (!buildMap.has(db.build_number)) {
-      buildMap.set(db.build_number, {
-        release_version: db.release_version,
-        release_date: db.release_date,
-      });
-    }
-  });
-  const uniqueBuilds = Array.from(buildMap.entries());
-
-  const filtered = allDatabases.filter(db =>
-    matchesFilters(db, selectedAgent, selectedEnvironment, selectedBuild)
-  );
 
   return (
     <CollapsibleGroupBox title="Manage Database" icon="📂" width="95%">
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: '0.5rem' }}>
-        <div style={{ flex: 1, minWidth: '180px' }}>
+        {/* Release Filter */}
+        <div style={{ minWidth: '140px' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
-            Game Agent
+            Release Filter
           </div>
           <select
-            value={selectedAgent}
-            onChange={(e) => {
-              setSelectedAgent(e.target.value);
-              setPauseEnabled(false);
-            }}
+            value={releaseFilter}
+            onChange={(e) => setReleaseFilter(e.target.value)}
             style={{
               width: '100%',
               padding: '0.4rem',
@@ -244,58 +211,22 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
               fontSize: '0.8rem',
             }}
           >
-            <option value="">Select Agent</option>
-            {uniqueAgents.map((agentId) => {
-              const agent = gameAgents.find((a) => a.agent_id === agentId);
-              return (
-                <option key={agentId} value={agentId}>
-                  {agent
-                    ? `${agent.short_name ?? agent.agent_id} • ${agent.host} (${agent.deploy_env} v${agent.version})${agent.machine_id ? ` | machine: ${agent.machine_id.substring(0, 8)}...` : ''}`
-                    : agentId}
-                </option>
-              );
-            })}
-          </select>
-        </div>
-        <div style={{ flex: 1, minWidth: '120px' }}>
-          <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
-            Environment
-          </div>
-          <select
-            value={selectedEnvironment}
-            onChange={(e) => {
-              setSelectedEnvironment(e.target.value);
-            }}
-            style={{
-              width: '100%',
-              padding: '0.4rem',
-              background: themeColors.bg,
-              border: '1px solid #2a2a3a',
-              borderRadius: '0.375rem',
-              color: textPrimary,
-              fontSize: '0.8rem',
-            }}
-          >
-            <option value="">Select Environment</option>
-            {uniqueEnvironments.map((env) => (
-              <option key={env} value={env}>
-                {env}
+            <option value="">All Releases</option>
+            {uniqueReleaseVersions.map((rv) => (
+              <option key={rv} value={rv}>
+                {rv}
               </option>
             ))}
           </select>
         </div>
-        <div style={{ minWidth: '120px' }}>
+        {/* Environment Filter */}
+        <div style={{ minWidth: '140px' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
-            Build
+            Environment Filter
           </div>
           <select
-            value={selectedBuild ?? ''}
-            onChange={(e) => {
-              const buildNumber = e.target.value ? parseInt(e.target.value) : null;
-              setSelectedBuild(buildNumber);
-              const buildInfo = uniqueBuilds.find(([bn]) => bn === buildNumber);
-              setSelectedBuildRelease(buildInfo ? buildInfo[1].release_version ?? '' : '');
-            }}
+            value={environmentFilter}
+            onChange={(e) => setEnvironmentFilter(e.target.value)}
             style={{
               width: '100%',
               padding: '0.4rem',
@@ -306,10 +237,10 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
               fontSize: '0.8rem',
             }}
           >
-            <option value="">Select Build</option>
-            {uniqueBuilds.map(([buildNumber, info]) => (
-              <option key={buildNumber} value={buildNumber}>
-                {buildNumber} ({info.release_version ?? 'unknown'})
+            <option value="">All Environments</option>
+            {uniqueEnvironments.map((env) => (
+              <option key={env} value={env}>
+                {env}
               </option>
             ))}
           </select>
@@ -322,11 +253,11 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
         </div>
         )}
 
-      {filtered.length > 0 && (
+      {databases.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', marginTop: '0.5rem' }}>
-          {filtered.map((db) => {
+          {databases.map((db) => {
             const release = db.release_version || 'unknown';
-            const isEnabled = isDatabaseEnabled(db);
+            const isEnabled = db.enabled;
             const isOpen = isDatabaseOpen(db);
             return (
               <div
@@ -498,9 +429,9 @@ export function RefDbManageControl({ isDarkTheme = true }: RefDbManageControlPro
           })}
         </div>
       )}
-      {allDatabases.length === 0 && (
+      {databases.length === 0 && !loading && (
         <div style={{ color: textMuted, fontStyle: 'italic', padding: '1rem' }}>
-          No databases available.
+          No enabled databases available.
         </div>
       )}
 

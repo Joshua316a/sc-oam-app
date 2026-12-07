@@ -12,6 +12,7 @@ import {
   updateAgentConfig,
 } from '../../api';
 import { getThemeColors } from '../../theme';
+import { extractJobsByAgent } from '../../utils/databaseGrouping';
 
 interface RefDbCreateControlProps {
   isDarkTheme?: boolean;
@@ -81,6 +82,9 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     return builds.filter((b) => b.environment === environment);
   };
 
+  // Group extracting (pending/running) jobs by agent
+  const extractingJobsByAgent = extractJobsByAgent(jobs, agents);
+
   const handleTogglePause = async () => {
     if (!selectedAgent || !agentConfig) return;
     const newVal = !agentConfig.pause_at_transition;
@@ -94,7 +98,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       } : { pause_at_transition: newVal, pause_requested: false, auto_extract: {}, game_root_path: undefined });
       setRequestMessage(`Pause at phase transition ${newVal ? 'enabled' : 'disabled'}.`);
     } catch (err: any) {
-      setRequestError(err.message || 'Failed to update pause setting');
+      setRequestError(err.message || 'Failed to pause setting');
     } finally {
       setConfigLoading(false);
     }
@@ -157,6 +161,11 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       case 'pending': return pendingColor;
       default: return textMuted;
     }
+  };
+
+  const formatJobTime = (ts: number | undefined): string => {
+    if (!ts) return '—';
+    return new Date(ts * 1000).toLocaleTimeString();
   };
 
   return (
@@ -323,74 +332,119 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
         </div>
       )}
 
-      {/* Jobs Table - Extraction Logs */}
+      {/* Extracting Jobs - grouped by Game Agent (source) */}
       <div style={{ marginTop: '1rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, fontWeight: '600' }}>
-            Extraction Job Logs
+            Extractions In Progress (grouped by Game Agent)
           </div>
         </div>
-        {jobs.length === 0 && (
+        {extractingJobsByAgent.length === 0 && (
           <div style={{ color: textMuted, fontStyle: 'italic', padding: '1rem' }}>
-            No extraction jobs yet.
+            No extractions in progress.
           </div>
         )}
-        {jobs.length > 0 && (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.75rem' }}>
-              <thead>
-                <tr style={{ textAlign: 'left', borderBottom: '1px solid #2a2a3a' }}>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Environment</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Build</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Status</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Time</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Records</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.map((job) => {
-                  const totalRecords = Object.values(job.record_counts || {}).reduce((a: number, b: number) => a + b, 0);
-                  return (
-                    <tr
-                      key={job.job_id}
-                      style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
+        {extractingJobsByAgent.length > 0 && (
+          <div>
+            {extractingJobsByAgent.map((agentGroup) => (
+              <div
+                key={agentGroup.agent_id}
+                style={{
+                  background: panelBg,
+                  border: '1px solid #2a2a3a',
+                  borderRadius: '0.5rem',
+                  marginBottom: '0.5rem',
+                  overflow: 'hidden',
+                  fontSize: '0.7rem',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '0.5rem 0.75rem',
+                    background: panelBorder,
+                    color: textPrimary,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span style={{ fontSize: '0.7rem', fontWeight: '600' }}>
+                      {agentGroup.agent_name}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '0.6rem',
+                        padding: '0.1rem 0.4rem',
+                        borderRadius: '0.2rem',
+                        background: pendingColor + '22',
+                        color: pendingColor,
+                        fontWeight: '600',
+                      }}
                     >
-                      <td style={{ padding: '0.5rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.7rem' }}>
-                        {job.job_id.replace('extract-', '')}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textPrimary }}>{job.environment}</td>
-                      <td style={{ padding: '0.5rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
-                      <td style={{ padding: '0.5rem' }}>
-                        <span
-                          style={{
-                            display: 'inline-block',
-                            padding: '0.1rem 0.4rem',
-                            borderRadius: '0.2rem',
-                            fontSize: '0.65rem',
-                            background: jobStatusColor(job.status) + '22',
-                            color: jobStatusColor(job.status),
-                            border: '1px solid ' + jobStatusColor(job.status) + '55',
-                          }}
-                        >
-                          {job.status}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textMuted, fontSize: '0.7rem' }}>
-                        {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textMuted, fontSize: '0.7rem' }}>
-                        {new Date((job.requested_at || 0) * 1000).toLocaleTimeString()}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textPrimary, fontSize: '0.7rem' }}>
-                        {totalRecords}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      {agentGroup.jobs.length} job(s)
+                    </span>
+                  </div>
+                </div>
+                <div style={{ padding: '0.5rem 0.75rem', background: panelBg }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.7rem' }}>
+                    <thead>
+                      <tr style={{ textAlign: 'left', borderBottom: '1px solid #1a1a2a' }}>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Environment</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Build</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Status</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Time</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Records</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {agentGroup.jobs.map((job) => {
+                        const totalRecords = (Object.values(job.record_counts || {}) as number[]).reduce((a: number, b: number) => a + b, 0);
+                        return (
+                          <tr
+                            key={job.job_id}
+                            style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
+                          >
+                            <td style={{ padding: '0.4rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.65rem' }}>
+                              {job.job_id.replace('extract-', '')}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
+                            <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
+                            <td style={{ padding: '0.4rem' }}>
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '0.1rem 0.4rem',
+                                  borderRadius: '0.2rem',
+                                  fontSize: '0.6rem',
+                                  background: jobStatusColor(job.status) + '22',
+                                  color: jobStatusColor(job.status),
+                                  border: '1px solid ' + jobStatusColor(job.status) + '55',
+                                }}
+                              >
+                                {job.status}
+                              </span>
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                              {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                              {formatJobTime(job.requested_at)}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
+                              {totalRecords}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>
