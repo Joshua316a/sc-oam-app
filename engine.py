@@ -234,33 +234,12 @@ def _provision_oauth_credentials(env_vars: dict) -> None:
 
 # ── Docker Compose Command Builder ─────────────────────────────────────────
 
-def build_compose_command(env, agent, base_port, frontend_port, game_data, profile_name="", profile=None):
+def build_compose_files(env, agent, profile_name="", profile=None):
     """
-    Build the docker compose up --build command based on agent type and env.
+    Build the list of docker compose file arguments based on agent type and env.
 
-    Environment compose files (dev/qa/prod.yml) are thin composition wrappers
-    — they define networks/volumes only, not services. Services come from
-    agent-specific compose files:
-
-    - agent.core.yml → backend service
-    - agent.web.yml → frontend service
-    - agent.game.yml → game agent service
-
-    Returns the command as a list of strings (for subprocess).
+    Returns a list of "--file=..." strings.
     """
-    # Determine compose project name
-    # Use the profile filename stem
-    # Strip "oam-" prefix if the stem starts with it
-    # e.g., qa-core -> sc-oam-app-qa-core, oam-qa-complete -> sc-oam-app-qa-complete
-    if profile_name and profile_name.startswith("oam-"):
-        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
-    elif profile_name:
-        profile_filename = profile_name
-    else:
-        profile_filename = f"{env}-{agent}"
-    project_name = f"sc-oam-app-{profile_filename}"
-
-    # Base docker compose files — always load base + environment (networks/volumes)
     compose_files = ["--file=docker-compose.yml"]
     env_yml = os.path.join(".", f"docker-compose.{env}.yml")
     if os.path.isfile(env_yml):
@@ -305,6 +284,69 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
             game_yml = os.path.join(".", "docker-compose.agent.game.yml")
             if os.path.isfile(game_yml):
                 compose_files.append(f"--file={game_yml}")
+
+    return compose_files
+
+
+def stop_existing_environment(env, agent, profile_name="", profile=None):
+    """
+    Stop and remove existing containers for the given environment/agent.
+
+    Ensures a clean slate before starting new containers, preventing
+    issues where old containers are in a bad state (e.g., restart loops)
+    and docker compose up --remove-orphans doesn't fully clean them up.
+    Works for both Core (backend + web frontend + db) and Game Agent stacks.
+    """
+    compose_files = build_compose_files(env, agent, profile_name, profile)
+
+    # Determine compose project name (same logic as build_compose_command)
+    if profile_name and profile_name.startswith("oam-"):
+        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
+    elif profile_name:
+        profile_filename = profile_name
+    else:
+        profile_filename = f"{env}-{agent}"
+    project_name = f"sc-oam-app-{profile_filename}"
+
+    # Stop existing containers
+    try:
+        down_cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "down"]
+        result = subprocess.run(down_cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            print(f"🛑 Stopped existing {agent} environment ({project_name})")
+        # If return code is non-zero, it might mean nothing was running — that's OK
+    except Exception as exc:
+        print(f"⚠️  Warning: Could not stop existing {agent} environment: {exc}", file=sys.stderr)
+
+
+def build_compose_command(env, agent, base_port, frontend_port, game_data, profile_name="", profile=None):
+    """
+    Build the docker compose up --build command based on agent type and env.
+
+    Environment compose files (dev/qa/prod.yml) are thin composition wrappers
+    — they define networks/volumes only, not services. Services come from
+    agent-specific compose files:
+
+    - agent.core.yml → backend service
+    - agent.web.yml → frontend service
+    - agent.game.yml → game agent service
+
+    Returns the command as a list of strings (for subprocess).
+    """
+    # Determine compose project name
+    # Use the profile filename stem
+    # Strip "oam-" prefix if the stem starts with it
+    # e.g., qa-core -> sc-oam-app-qa-core, oam-qa-complete -> sc-oam-app-qa-complete
+    if profile_name and profile_name.startswith("oam-"):
+        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
+    elif profile_name:
+        profile_filename = profile_name
+    else:
+        profile_filename = f"{env}-{agent}"
+    project_name = f"sc-oam-app-{profile_filename}"
+
+    # Build compose file list
+    compose_files = build_compose_files(env, agent, profile_name, profile)
 
     # Game data env var for gameagnt
     env_vars = {}
@@ -454,6 +496,9 @@ def main(argv=None):
             machine_id_path.write_text(str(uuid.uuid4()) + "\n")
     except Exception:
         pass  # Non-fatal; agent will fall back to hostname if no machine-id
+
+    # ── Stop any existing environment for this agent/environment ─────────
+    stop_existing_environment(environment, agent, profile_name, profile)
 
     # ── Build and run docker compose ─────────────────────────────────────
     try:
