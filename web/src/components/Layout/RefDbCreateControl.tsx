@@ -58,12 +58,12 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const loadAllData = async () => {
     try {
       const [agentRes, buildRes, jobRes] = await Promise.all([
-        listAgents(),
-        listBuilds(),
-        listExtractionJobs(),
+        listAgents().catch(() => ({ agents: [] })),
+        listBuilds().catch(() => ({ builds: [] })),
+        listExtractionJobs().catch(() => ({ jobs: [] })),
       ]);
-      setAgents(agentRes.agents);
-      setBuilds(buildRes.builds);
+      setAgents(agentRes.agents || []);
+      setBuilds(buildRes.builds || []);
       setJobs(jobRes.jobs || []);
     } catch (err) {
       console.error('Failed to load data:', err);
