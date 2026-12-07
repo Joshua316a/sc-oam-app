@@ -991,7 +991,14 @@ def run_extraction_pipeline(
 
                             fp = member.filename.lower()
                             if fp.endswith(".xml"):
-                                parsed = parse_xml_content(p4k_file, member)
+                                try:
+                                    parsed = parse_xml_content(p4k_file, member)
+                                except Exception as exc:
+                                    print(
+                                        f"   ⚠️  Phase 2 XML parse error for {member.filename}: {exc}",
+                                        flush=True,
+                                    )
+                                    parsed = None
                                 if parsed and db_session_factory:
                                     try:
                                         db = db_session_factory()
@@ -1011,7 +1018,14 @@ def run_extraction_pipeline(
                                         pass
                                     content_count += 1
                             elif fp.endswith(".socpak"):
-                                parsed = parse_socpak_content(p4k_file, member)
+                                try:
+                                    parsed = parse_socpak_content(p4k_file, member)
+                                except Exception as exc:
+                                    print(
+                                        f"   ⚠️  Phase 2 SocPak parse error for {member.filename}: {exc}",
+                                        flush=True,
+                                    )
+                                    parsed = None
                                 if parsed and db_session_factory:
                                     try:
                                         db = db_session_factory()
