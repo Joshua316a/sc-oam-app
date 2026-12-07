@@ -75,7 +75,6 @@ DISCOVERY_BROADCAST_TIMEOUT = 10  # seconds to wait for Core ACK before HTTP fal
 @dataclass
 class AgentInfo:
     """Serialized agent information for registration/discovery."""
-    agent_id: Optional[str] = None  # None = Core assigns on first registration
     agent_type: str          # core | gameagnt | web | <custom>
     agent_role: str          # primary | extraction | frontend | <custom>
     deploy_env: str          # dev | qa | prod
@@ -88,6 +87,7 @@ class AgentInfo:
     registered_at: Optional[float] = None
     last_heartbeat: Optional[float] = None
     machine_id: Optional[str] = None  # Hardware-level machine fingerprint (UUID5 GUID source)
+    agent_id: Optional[str] = None  # None = Core assigns on first registration
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
