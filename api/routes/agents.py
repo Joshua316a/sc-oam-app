@@ -1248,26 +1248,26 @@ async def load_extracted_database(build_number: int, database_name: str) -> Dict
                 detail=f"Database '{database_name}' not found for build {build_number}",
             )
 
-        # ── Clear open state from ALL databases (only one can be open at a time) ──
-        # A disabled database could still be open if it was replaced while open,
-        # so we clear loaded_at from every database, not just enabled ones.
-        db.query(ExtractionDatabase).update({
+        # ── Mark this database as enabled/open FIRST ──
+        # Set loaded_at = True on this database before disabling others, to
+        # avoid any SQLAlchemy flush-order race where the bulk UPDATE below
+        # could overwrite loaded_at back to None.
+        db_row.loaded_at = True
+        db_row.enabled = True
+        db_row.locked_by_agent_id = None  # Will be set by the agent when it opens
+
+        # ── Disable all OTHER databases (only one can be open at a time) ──
+        # Exclude this database from the bulk UPDATE so its loaded_at = True
+        # is preserved.
+        db.query(ExtractionDatabase).filter(
+            ExtractionDatabase.id != db_row.id,
+            ExtractionDatabase.enabled == True  # noqa: E712
+        ).update({
+            ExtractionDatabase.enabled: False,
             ExtractionDatabase.loaded_at: None,
             ExtractionDatabase.locked_by_agent_id: None,
         })
 
-        # ── Disable all databases except the one being loaded ──
-        db.query(ExtractionDatabase).filter(
-            ExtractionDatabase.database_name != database_name,
-            ExtractionDatabase.build_number != build_number,
-        ).update({
-            ExtractionDatabase.enabled: False,
-        })
-
-        # ── Mark this database as enabled/open ──
-        db_row.loaded_at = True
-        db_row.enabled = True
-        db_row.locked_by_agent_id = None  # Will be set by the agent when it opens
         db.commit()
         db.refresh(db_row)
         database_path = db_row.database_path
