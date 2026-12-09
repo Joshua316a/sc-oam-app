@@ -83,7 +83,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     phase_0_dcb?: boolean;
     phase_1_metadata?: boolean;
     phase_2_content?: boolean;
-  }>({ phase_0_dcb: true, phase_1_metadata: true, phase_2_content: false });
+  }>({ phase_0_dcb: true, phase_1_metadata: true, phase_2_content: true });
   const [resumeFromCompleted, setResumeFromCompleted] = useState(false);
   const [contentFilter, setContentFilter] = useState<any>({});
   const [databaseExists, setDatabaseExists] = useState(false);
@@ -94,8 +94,41 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const contentConfig = {
     phase_0_dcb: true,
     phase_1_metadata: true,
-    phase_2_content: false,
+    phase_2_content: true,
   };
+
+  // ── Data Loading ────────────────────────────────────────────────────
+  useEffect(() => {
+    // Initialize contentFilter with ALL sub-phases enabled by default
+    setContentFilter({
+      sub_phases: subPhaseTemplates.map((tmpl) => ({
+        name: tmpl.label,
+        enabled: true,
+        path_patterns: tmpl.path_patterns,
+        record_types: tmpl.record_types,
+      })),
+    });
+
+    // Load agents, builds, and jobs on mount + poll every 5s
+    const loadAllData = async () => {
+      try {
+        const [agentRes, buildRes, jobRes] = await Promise.all([
+          listAgents().catch(() => ({ agents: [] })),
+          listBuilds().catch(() => ({ builds: [] })),
+          listExtractionJobs().catch(() => ({ jobs: [] })),
+        ]);
+        setAgents(agentRes.agents || []);
+        setBuilds(buildRes.builds || []);
+        setJobs(jobRes.jobs || []);
+      } catch (err) {
+        console.error('Failed to load data:', err);
+      }
+    };
+
+    loadAllData();
+    const interval = setInterval(loadAllData, 5000);
+    return () => clearInterval(interval);
+  }, []);
 
   const subPhaseTemplates = [
     {
