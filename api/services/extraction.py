@@ -1348,6 +1348,9 @@ def run_extraction_pipeline(
                         "records_inserted": inserted,
                     },
                 )
+                # Mark Phase 1 as complete so Phase 2 dependency check passes
+                # for subsequent files in the loop
+                completed_phases.add("phase_1_metadata")
 
             # ── Phase 2: Content Parsing ──
             if phase_2_enabled and ("phase_2_content" not in completed_phases or validate_correct_map.get("phase_2_content", False)):
@@ -1692,7 +1695,7 @@ def run_extraction_pipeline(
             except Exception as cb_exc:
                 print(f"⚠️  Phase 1 callback failed: {cb_exc}", flush=True)
 
-    if parse_content and "phase_2_content" not in completed_phases:
+    if phase_2_enabled and "phase_2_content" not in completed_phases:
         completed_phases.add("phase_2_content")
         if phase_complete_callback:
             try:
