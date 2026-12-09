@@ -257,6 +257,11 @@ def _save_registry() -> None:
     try:
         data = {aid: info.model_dump() for aid, info in _agents.items()}
         _AGENT_REGISTRY_PATH.write_text(json.dumps(data, indent=2))
+        logger.debug(
+            "Registry saved: %d agent(s) persisted: %s",
+            len(_agents),
+            ", ".join(sorted(_agents.keys())),
+        )
     except Exception:
         pass
 
@@ -266,10 +271,19 @@ def _load_registry() -> None:
     try:
         if _AGENT_REGISTRY_PATH.exists():
             data = json.loads(_AGENT_REGISTRY_PATH.read_text())
+            loaded_count = 0
             for aid, info_dict in data.items():
                 _agents[aid] = AgentInfo.model_validate(info_dict)
-    except Exception:
-        pass
+                loaded_count += 1
+            logger.info(
+                "Registry loaded: %d agent(s) from disk: %s",
+                loaded_count,
+                ", ".join(sorted(_agents.keys())),
+            )
+        else:
+            logger.debug("Registry file does not exist, starting with empty _agents")
+    except Exception as exc:
+        logger.warning("Failed to load registry: %s", exc)
 
 
 # Load any previously persisted agents on module import
@@ -366,6 +380,13 @@ def _prune_stale_agents() -> int:
             if now - info.last_heartbeat > STALE_PRUNE_THRESHOLD_SECONDS:
                 to_remove.append(agent_id)
         for agent_id in to_remove:
+            logger.warning(
+                "Pruning stale agent %s from registry (status=%s, last_heartbeat=%s, age=%.1fs)",
+                agent_id,
+                info.status,
+                info.last_heartbeat,
+                now - info.last_heartbeat if info.last_heartbeat else None,
+            )
             del _agents[agent_id]
             _save_registry()
     if to_remove:
@@ -640,6 +661,17 @@ class ExtractionJobRequest(BaseModel):
         False,
         description="If True, skip phases already marked completed in a previous run of this job.",
     )
+    # Content filter: cherry-pick which content files Phase 2 should parse.
+    # Keys:
+    #   path_patterns: list of glob patterns (e.g. ["*/Items/*", "*/Vehicles/*"])
+    #   record_types: list of DCB record_type values (e.g. ["ItemTypeDefinition"])
+    #   item_type_ids: list of SItemDefinition.Type integer values
+    #   subtype_ids: list of SItemDefinition.SubType integer values
+    content_filter: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Phase 2 content filter for cherry-picking what to parse. "
+                    "Keys: path_patterns, record_types, item_type_ids, subtype_ids.",
+    )
 
 
 class ExtractionJobInfo(BaseModel):
@@ -667,6 +699,14 @@ class ExtractionJobInfo(BaseModel):
         description="Phase configuration dict. Keys: 'phase_0_dcb', 'phase_1_metadata', 'phase_2_content'.",
     )
     completed_phases: List[str] = Field(default_factory=list, description="List of completed phase names")
+    content_filter: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Phase 2 content filter for cherry-picking what to parse.",
+    )
+    validate_correct: Optional[Dict[str, bool]] = Field(
+        None,
+        description="Validate/correct mode per phase for already-completed phases.",
+    )
 
 
 # ─── Agent Registration ──────────────────────────────────────────────
@@ -805,6 +845,16 @@ async def register_agent(payload: AgentRegisterRequest) -> Dict[str, Any]:
     with _agents_lock:
         _agents[payload.agent_id] = info
         _save_registry()
+        logger.info(
+            "Agent added to _agents registry: agent_id=%s type=%s role=%s host=%s port=%d machine_id=%s total_agents=%d",
+            payload.agent_id,
+            payload.agent_type,
+            payload.agent_role,
+            payload.host,
+            payload.port,
+            payload.machine_id[:8] if payload.machine_id else "unknown",
+            len(_agents),
+        )
 
     return {
         "status": "registered",
@@ -2320,18 +2370,131 @@ async def request_extraction(
     DEFAULT_PHASE_CONFIG = {
         "phase_0_dcb": True,
         "phase_1_metadata": True,
-        "phase_2_content": False,
+        "phase_2_content": True,
     }
-    phase_config = payload.phase_config if payload.phase_config is not None else dict(DEFAULT_PHASE_CONFIG)
+    user_phase_config = payload.phase_config if payload.phase_config is not None else dict(DEFAULT_PHASE_CONFIG)
+
+    # Phase dependency map: phase -> list of required dependency phases
+    PHASE_DEPENDENCIES = {
+        "phase_0_dcb": [],
+        "phase_1_metadata": ["phase_0_dcb"],
+        "phase_2_content": ["phase_0_dcb", "phase_1_metadata"],
+    }
+
+    # Check existing extraction state for this agent+environment+build
+    # to determine which phases are already completed
+    existing_completed_phases: list = []
+    database_exists = False
+    try:
+        db_check = _db_session()
+        try:
+            # Look for the most recent completed job for this agent+environment+build
+            latest_job = (
+                db_check.query(ExtractionJob)
+                .filter(
+                    ExtractionJob.agent_id == agent_id,
+                    ExtractionJob.environment == payload.environment,
+                    ExtractionJob.build_number == build_number,
+                    ExtractionJob.status == "completed",
+                )
+                .order_by(ExtractionJob.requested_at.desc())
+                .first()
+            )
+            if latest_job and latest_job.completed_phases:
+                existing_completed_phases = json.loads(latest_job.completed_phases)
+            # Check if any extraction database exists for this build
+            db_count = (
+                db_check.query(ExtractionDatabase)
+                .filter(
+                    ExtractionDatabase.build_number == build_number,
+                    ExtractionDatabase.environment == payload.environment,
+                )
+                .count()
+            )
+            database_exists = db_count > 0
+        finally:
+            db_check.close()
+    except Exception:
+        existing_completed_phases = []
+        database_exists = False
+
+    # ── Determine effective phase config based on user rules ──
+    # Rule 1: A checked phase only runs if its dependencies have successfully completed
+    # Rule 2: If requesting an already-completed phase → validate/correct stored data
+    # Rule 3: If database does not exist → ALL phases run in order, checked phase = stop point
+    effective_phase_config = dict(DEFAULT_PHASE_CONFIG)  # start with all disabled
+
+    # Determine which phases the user explicitly wants
+    user_wants_phase_0 = user_phase_config.get("phase_0_dcb", False)
+    user_wants_phase_1 = user_phase_config.get("phase_1_metadata", False)
+    user_wants_phase_2 = user_phase_config.get("phase_2_content", False)
 
     # Validate ordering: phase_2_content requires phase_0_dcb AND phase_1_metadata
-    if phase_config.get("phase_2_content", False):
-        if not phase_config.get("phase_0_dcb", False):
+    if user_wants_phase_2:
+        if not user_wants_phase_0:
             raise HTTPException(
                 status_code=400,
                 detail="phase_2_content requires phase_0_dcb to be enabled",
             )
-        if not phase_config.get("phase_1_metadata", False):
+        if not user_wants_phase_1:
+            raise HTTPException(
+                status_code=400,
+                detail="phase_2_content requires phase_1_metadata to be enabled",
+            )
+    # Validate ordering: phase_1_metadata requires phase_0_dcb
+    if user_wants_phase_1 and not user_wants_phase_0:
+        raise HTTPException(
+            status_code=400,
+            detail="phase_1_metadata requires phase_0_dcb to be enabled",
+        )
+
+    if database_exists:
+        # Database exists: respect user's phase selection with dependency enforcement
+        # Phase 0: always runs if requested (no dependencies)
+        effective_phase_config["phase_0_dcb"] = user_wants_phase_0
+
+        # Phase 1: runs if requested AND phase_0 completed (either previously or just now)
+        phase_0_will_complete = user_wants_phase_0 or "phase_0_dcb" in existing_completed_phases
+        effective_phase_config["phase_1_metadata"] = user_wants_phase_1 and phase_0_will_complete
+
+        # Phase 2: runs if requested AND phase_0 AND phase_1 completed
+        phase_1_will_complete = (
+            effective_phase_config["phase_1_metadata"] or "phase_1_metadata" in existing_completed_phases
+        )
+        effective_phase_config["phase_2_content"] = user_wants_phase_2 and phase_0_will_complete and phase_1_will_complete
+
+        # If user requests an already-completed phase, mark it for validate/correct
+        # (the pipeline will handle this via completed_phases + re-validation flag)
+        for phase_name in ["phase_0_dcb", "phase_1_metadata", "phase_2_content"]:
+            if effective_phase_config.get(phase_name, False) and phase_name in existing_completed_phases:
+                # Mark for validate/correct — the pipeline skips full re-extraction
+                pass
+    else:
+        # Database does not exist: ALL phases run in order
+        # The checked phase indicates where to stop/pause
+        effective_phase_config["phase_0_dcb"] = True
+        effective_phase_config["phase_1_metadata"] = True
+        effective_phase_config["phase_2_content"] = True
+
+        # If user only wants up to phase 0 or 1, stop there
+        if not user_wants_phase_2:
+            effective_phase_config["phase_2_content"] = False
+        if not user_wants_phase_1:
+            effective_phase_config["phase_1_metadata"] = False
+            effective_phase_config["phase_2_content"] = False
+        if not user_wants_phase_0:
+            effective_phase_config["phase_0_dcb"] = False
+            effective_phase_config["phase_1_metadata"] = False
+            effective_phase_config["phase_2_content"] = False
+
+    # Validate ordering: phase_2_content requires phase_0_dcb AND phase_1_metadata
+    if effective_phase_config.get("phase_2_content", False):
+        if not effective_phase_config.get("phase_0_dcb", False):
+            raise HTTPException(
+                status_code=400,
+                detail="phase_2_content requires phase_0_dcb to be enabled",
+            )
+        if not effective_phase_config.get("phase_1_metadata", False):
             raise HTTPException(
                 status_code=400,
                 detail="phase_2_content requires phase_1_metadata to be enabled",
@@ -2340,30 +2503,12 @@ async def request_extraction(
     # Determine completed phases for restart logic
     completed_phases: list = []
     if payload.resume_from_completed:
-        # Look for the most recent job for this agent+environment+build to find completed phases
-        try:
-            existing_db = _db_session()
-            try:
-                latest_job = (
-                    existing_db.query(ExtractionJob)
-                    .filter(
-                        ExtractionJob.agent_id == agent_id,
-                        ExtractionJob.environment == payload.environment,
-                        ExtractionJob.build_number == build_number,
-                    )
-                    .order_by(ExtractionJob.requested_at.desc())
-                    .first()
-                )
-                if latest_job and latest_job.completed_phases:
-                    completed_phases = json.loads(latest_job.completed_phases)
-            finally:
-                existing_db.close()
-        except Exception:
-            # If we can't read previous jobs, start fresh
-            completed_phases = []
-    else:
-        # Fresh start: no phases completed yet
-        completed_phases = []
+        completed_phases = existing_completed_phases.copy()
+    # For validate/correct of already-completed phases, include them so pipeline
+    # knows they exist but may need re-validation
+    elif database_exists:
+        # Include already-completed phases so the pipeline can validate/correct them
+        completed_phases = existing_completed_phases.copy()
 
     # If resuming, validate that we don't request a phase that wasn't previously completed
     # (ordering already validated above)
@@ -2413,16 +2558,29 @@ async def request_extraction(
             files_processed=0,
             total_files=0,
             pause_at_transition=payload.pause_at_transition if payload.pause_at_transition is not None else False,
-            phase_config=json.dumps(phase_config),
+            phase_config=json.dumps(effective_phase_config),
             completed_phases=json.dumps(completed_phases),
+            content_filter=json.dumps(payload.content_filter) if payload.content_filter else None,
+            validate_correct=json.dumps(
+                {
+                    phase: phase in existing_completed_phases
+                    for phase in ["phase_0_dcb", "phase_1_metadata", "phase_2_content"]
+                    if effective_phase_config.get(phase, False)
+                }
+            ),
         )
         db.add(db_job)
         db.commit()
         db.refresh(db_job)
         # Also set it on the Pydantic model for the response
         job.pause_at_transition = db_job.pause_at_transition
-        job.phase_config = phase_config
+        job.phase_config = effective_phase_config
         job.completed_phases = completed_phases
+        job.validate_correct = {
+            phase: phase in existing_completed_phases
+            for phase in ["phase_0_dcb", "phase_1_metadata", "phase_2_content"]
+            if effective_phase_config.get(phase, False)
+        }
     finally:
         db.close()
 
@@ -2433,8 +2591,11 @@ async def request_extraction(
         "environment": payload.environment,
         "build_number": build_number,
         "pause_at_transition": job.pause_at_transition,
-        "phase_config": phase_config,
+        "phase_config": effective_phase_config,
         "completed_phases": completed_phases,
+        "validate_correct": job.validate_correct,
+        "content_filter": payload.content_filter,
+        "database_exists": database_exists,
         "message": f"Extraction job {job_id} created for agent {agent_id} on {payload.environment}",
     }
 
@@ -2696,7 +2857,18 @@ async def agent_heartbeat(agent_id: str, payload: AgentHeartbeatRequest) -> Dict
     with _agents_lock:
         info = _agents.get(agent_id)
         if not info:
+            logger.warning(
+                "Heartbeat 404: agent_id=%s not in _agents registry (registered_agents=%s)",
+                agent_id,
+                ", ".join(sorted(_agents.keys())) if _agents else "none",
+            )
             raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+        logger.debug(
+            "Heartbeat OK: agent_id=%s status=%s last_heartbeat=%.1f",
+            agent_id,
+            info.status,
+            info.last_heartbeat or 0,
+        )
         info.status = payload.status
         info.last_heartbeat = time.time()
         info.capabilities = payload.capabilities
@@ -2803,9 +2975,18 @@ async def resume_agent(agent_id: str) -> Dict[str, Any]:
 async def deregister_agent(agent_id: str) -> Dict[str, Any]:
     with _agents_lock:
         if agent_id not in _agents:
+            logger.warning(
+                "Deregister 404: agent_id=%s not in _agents registry",
+                agent_id,
+            )
             raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
         del _agents[agent_id]
         _save_registry()
+        logger.warning(
+            "Agent deregistered from _agents registry: agent_id=%s remaining_agents=%d",
+            agent_id,
+            len(_agents),
+        )
     with _build_extraction_source_lock:
         to_remove = [bn for bn, aid in _build_extraction_source.items() if aid == agent_id]
         for bn in to_remove:
@@ -2853,6 +3034,10 @@ async def system_reset() -> Dict[str, Any]:
         agents_cleared = len(_agents)
         _agents.clear()
         _save_registry()
+        logger.warning(
+            "SYSTEM RESET: cleared %d agent(s) from _agents registry",
+            agents_cleared,
+        )
 
     with _game_builds_lock:
         builds_cleared = len(_game_builds)
