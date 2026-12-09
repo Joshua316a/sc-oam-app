@@ -137,6 +137,10 @@ def apply_profile(profile):
             frontend_port = comp_settings.get("frontend_port", frontend_port)
             game_data = comp_settings.get("game_data", game_data)
 
+    # Normalize agent type aliases: "gameagent" → "gameagnt" (consistent with CLI mode)
+    if agent == "gameagent":
+        agent = "gameagnt"
+
     return environment, agent, base_port, frontend_port, game_data
 
 
@@ -350,9 +354,20 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
 
     # Game data env var for gameagnt
     env_vars = {}
-    if game_data:
-        env_vars["GAME_DATA_HOST_PATH"] = game_data
+    if agent == "gameagnt":
         env_vars["GAME_ROOT_PATH"] = "/game/data"
+        if game_data:
+            env_vars["GAME_DATA_HOST_PATH"] = game_data
+        else:
+            # Fallback: read GAME_DATA_HOST_PATH from .env.gameagent
+            _game_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.gameagent")
+            if os.path.isfile(_game_env_path):
+                with open(_game_env_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("GAME_DATA_HOST_PATH="):
+                            env_vars["GAME_DATA_HOST_PATH"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                            break
 
     # Base port / frontend port
     if base_port:
@@ -399,6 +414,30 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
     cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "up", "--build", "--remove-orphans", "--detach"]
 
     return cmd, env_vars
+
+
+# ── Duplicate Project Detection ───────────────────────────────────────────
+
+def check_existing_game_agent(environment: str) -> str | None:
+    """Check if a Game Agent compose project is already running.
+
+    Returns the name of the running container if found, otherwise None.
+    This prevents launching two Game Agent projects that would share
+    the same Docker Compose project name space but with different names
+    (e.g. sc-oam-app-qa-gameagent vs sc-oam-app-qa-gameagnt).
+    """
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, check=True,
+        )
+        running = result.stdout.strip().split("\n")
+        game_agents = [n for n in running if "game-agent" in n and environment in n]
+        if game_agents:
+            return game_agents[0]
+    except subprocess.CalledProcessError:
+        pass
+    return None
 
 
 # ── Main Entry Point ──────────────────────────────────────────────────────
@@ -499,6 +538,68 @@ def main(argv=None):
 
     # ── Stop any existing environment for this agent/environment ─────────
     stop_existing_environment(environment, agent, profile_name, profile)
+
+    # ── Protection: Prevent duplicate Game Agent projects ----------------
+    if agent == "gameagnt":
+        existing = check_existing_game_agent(environment)
+        if existing:
+            print(
+                f"❌ Error: Game Agent container already running: {existing}",
+                file=sys.stderr,
+            )
+            print(
+                f"   Stop it first or use the same compose project to manage it.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    # ── Protection: Validate Game Data path exists on host ----------------
+    if agent == "gameagnt" and game_data:
+        if not os.path.isdir(game_data):
+            print(
+                f"❌ Error: GAME_DATA_HOST_PATH does not exist: {game_data}",
+                file=sys.stderr,
+            )
+            print(
+                "   Game Agent requires a valid Star Citizen installation directory.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # Check for Data.p4k in common subdirectories
+        data_p4k_live = os.path.join(game_data, "LIVE", "Data.p4k")
+        data_p4k_old = os.path.join(game_data, "OLD", "Data.p4k")
+        if not os.path.isfile(data_p4k_live) and not os.path.isfile(data_p4k_old):
+            print(
+                f"⚠️  Warning: No Data.p4k found in {game_data}/LIVE or {game_data}/OLD.",
+                file=sys.stderr,
+            )
+            print(
+                "   Game Agent may not be able to register with Core.",
+                file=sys.stderr,
+            )
+
+    # ── Protection: Verify Core backend is reachable before starting Game Agent
+    if agent == "gameagnt":
+        import urllib.request
+        core_url = os.environ.get(
+            "OAM_CORE_BACKEND_URL", "http://backend:8000/api"
+        )
+        # Check from host perspective (localhost instead of backend Docker hostname)
+        host_url = core_url.replace("backend:8000", "localhost:8000").replace(
+            "backend:8001", "localhost:8001"
+        ).replace("backend:8002", "localhost:8002")
+        try:
+            urllib.request.urlopen(f"{host_url}/status", timeout=5)
+        except Exception:
+            print(
+                f"❌ Error: Core backend not reachable at {host_url}",
+                file=sys.stderr,
+            )
+            print(
+                f"   Start Core first: ./run.sh {environment} core",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     # ── Build and run docker compose ─────────────────────────────────────
     try:

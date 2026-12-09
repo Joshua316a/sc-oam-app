@@ -113,6 +113,17 @@ $env:SERVICE_FRONTEND_PORT = $FrontendPort
 $env:GAME_DATA_HOST_PATH = $GameDataHostPath
 $env:GAME_ROOT_PATH = $GameRootPath
 
+# ── Protection: Warn if Game Agent container is already running ----------
+if ($Agent -eq 'gameagnt' -and $Environment) {
+    $running = docker ps --format "{{.Names}}" 2>$null | Select-String "game-agent" | Select-String $Environment
+    if ($running) {
+        Write-Host ""
+        Write-Host "⚠️ Warning: Game Agent container already running: $running" -ForegroundColor Yellow
+        Write-Host "   Stop it first or use the same project to manage it."
+        Write-Host ""
+    }
+}
+
 # Build the docker compose command
 # Map agent argument to compose file name: core->core, gameagnt->game, web->web
 $AgentComposeName = 'core'
