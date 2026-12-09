@@ -77,7 +77,6 @@ from core_lib.patch_notes import (
     get_release_info,
     get_latest_live_release,
 )
-from api.services.extraction import _read_phase_status
 from core_lib.logging_manager import (
     log_operation,
     log_error,
@@ -1978,9 +1977,8 @@ async def get_database_phase_status(build_number: int, database_name: str) -> Di
             detail=f"Database '{database_name}' not found for build {build_number}",
         )
 
-    # Read phase status from the SQLite database file
-    db_path = Path(db_row.database_path)
-    phase_entries = _read_phase_status(db_path)
+    # Read phase_status from PostgreSQL ExtractionDatabase row
+    phase_entries = db_row.phase_status or []
 
     return {
         "build_number": build_number,

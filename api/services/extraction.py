@@ -408,15 +408,30 @@ def _record_phase_status(
     records_count: int = 0,
     status: str = "completed",
     started_at: Optional[float] = None,
+    completed_at: Optional[float] = None,
     details: Optional[Dict[str, Any]] = None,
     db_session_factory: Optional[callable] = None,
+    entries_list: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Record a phase status entry.
 
     Phase status is tracked via the job status API and phase_complete_callback.
-    This function logs the status for visibility.
+    If entries_list is provided, the entry dict is appended to it for collection
+    and later storage in the ExtractionDatabase PostgreSQL row.
     """
     import json as _json
+    import time as _time
+
+    entry: Dict[str, Any] = {
+        "id": f"{phase_name}_{int((started_at or _time.time()) * 1000)}",
+        "phase_name": phase_name,
+        "status": status,
+        "records_count": records_count,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "section_file": section_file,
+        "details": details or {},
+    }
     details_str = _json.dumps(details) if details else "{}"
     print(
         f"   📊 Phase: {phase_name} | Status: {status} | "
@@ -425,14 +440,35 @@ def _record_phase_status(
         flush=True,
     )
 
+    if entries_list is not None:
+        entries_list.append(entry)
 
-def _read_phase_status(db_path: Path = None) -> List[Dict[str, Any]]:
+
+def _read_phase_status(db_path: Path = None, db_session_factory: Optional[callable] = None,
+                        build_number: Optional[int] = None,
+                        database_name: Optional[str] = None) -> List[Dict[str, Any]]:
     """Read phase status entries.
 
-    Phase status is now tracked via the job status API and extraction_databases
-    table in PostgreSQL. This function returns an empty list as phase status
-    is no longer stored in SQLite.
+    Phase status is tracked via the job status API and extraction_databases
+    table in PostgreSQL. Reads from the ExtractionDatabase.phase_status column.
+    If build_number and database_name are provided with a db_session_factory,
+    queries PostgreSQL directly. Otherwise returns empty list.
     """
+    if db_session_factory and build_number is not None and database_name is not None:
+        try:
+            from api.models.extraction_database import ExtractionDatabase
+            db = db_session_factory()
+            try:
+                row = db.query(ExtractionDatabase).filter(
+                    ExtractionDatabase.build_number == build_number,
+                    ExtractionDatabase.database_name == database_name,
+                ).first()
+                if row and row.phase_status:
+                    return row.phase_status
+            finally:
+                db.close()
+        except Exception as e:
+            print(f"⚠️  Failed to read phase_status from PostgreSQL: {e}", flush=True)
     return []
 
 
@@ -1092,6 +1128,9 @@ def run_extraction_pipeline(
             "message": f"All {len(p4k_files)} p4k files already processed (cached)",
         }
 
+    # ── Phase status entries collection ──
+    phase_status_entries: List[Dict[str, Any]] = []
+
     # ③ Phase 0: Parse Game2.dcb from within Data.p4k (DCB-first order per client)
     total_dcb_records = state.get("total_dcb_records", 0)
     dcb_records: Dict[str, Any] = {}
@@ -1192,6 +1231,21 @@ def run_extraction_pipeline(
 
     # ── Phase 0 Complete ──
     completed_phases.add("phase_0_dcb")
+    phase_status_entries.append({
+        "id": f"phase_0_dcb_{int(time.time() * 1000)}",
+        "phase_name": "phase_0_dcb",
+        "status": "completed",
+        "records_count": total_dcb_records,
+        "started_at": None,
+        "completed_at": time.time(),
+        "section_file": None,
+        "details": {
+            "phase": "phase_0_dcb",
+            "phase_name": "DCB Parsing",
+            "description": "Game2.dcb metadata extraction",
+            "records_count": total_dcb_records,
+        },
+    })
     if phase_complete_callback:
         try:
             phase_complete_callback(
@@ -1287,6 +1341,7 @@ def run_extraction_pipeline(
                     section_file=str(p4k_file.name),
                     records_count=inserted,
                     status="completed",
+                    entries_list=phase_status_entries,
                     details={
                         "p4k_file": str(p4k_file),
                         "phase": "file_metadata_extraction",
@@ -1490,6 +1545,7 @@ def run_extraction_pipeline(
                         section_file=str(p4k_file.name),
                         records_count=content_count,
                         status="completed",
+                        entries_list=phase_status_entries,
                         details={
                             "p4k_file": str(p4k_file),
                             "phase": "content_parsing",
@@ -1532,6 +1588,7 @@ def run_extraction_pipeline(
                         section_file=str(p4k_file.name),
                         records_count=inserted,
                         status="completed",
+                        entries_list=phase_status_entries,
                         details={
                             "p4k_file": str(p4k_file),
                             "phase": "file_metadata_extraction",
@@ -1589,11 +1646,11 @@ def run_extraction_pipeline(
             # Record error phase status
             try:
                 _record_phase_status(
-                    
                     phase_name="phase_error",
                     section_file=str(p4k_file.name),
                     records_count=0,
                     status="error",
+                    entries_list=phase_status_entries,
                     details={
                         "p4k_file": str(p4k_file),
                         "error": str(exc),
@@ -1657,9 +1714,6 @@ def run_extraction_pipeline(
 
     state["completed_phases"] = list(completed_phases)
     _save_state(state_path, state)
-
-    # Phase status is tracked via job status API and extraction_databases table
-    phase_status_entries = []
 
     return {
         "status": "success",
