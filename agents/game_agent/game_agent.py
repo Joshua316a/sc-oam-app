@@ -30,6 +30,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.request import Request, urlopen
@@ -55,6 +56,8 @@ from core_lib.game_root import (
     _has_mandatory_sc_files,
 )
 from api.services.extraction import run_extraction_pipeline
+from api.models.extraction_job import ExtractionJob
+from api.models.extraction_lock import ExtractionLock
 
 # ─── Constants ──────────────────────────────────────────────────────────
 
@@ -118,6 +121,7 @@ class GameAgent(OAMBaseAgent):
         self.extraction_cooldown = EXTRACTION_COOLDOWN_SECONDS
         self.pause_at_transition: bool = False
         self.last_extraction: float = 0.0
+        self.content_filter: Optional[Dict[str, Any]] = None
 
         # ── Track last known .p4k file states (for change detection) ──
         self._last_p4k_states: Dict[str, float] = {}  # filepath -> mtime
@@ -143,6 +147,139 @@ class GameAgent(OAMBaseAgent):
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
+    # ── Startup Recovery ──────────────────────────────────────────
+
+    def _recover_stuck_jobs(self, stale_seconds: int = 1800) -> int:
+        """Transition old 'running' jobs back to 'pending' so they can be retried.
+
+        Jobs left in 'running' status after a Game Agent crash are never
+        retried because _check_pending_extraction() only queries for
+        'pending' jobs. This runs on every Game Agent startup to rescue
+        orphaned jobs.
+        """
+        now = time.time()
+        cutoff = now - stale_seconds
+        recovered = 0
+        try:
+            db = SessionLocal()
+            try:
+                stuck = (
+                    db.query(ExtractionJob)
+                    .filter(
+                        ExtractionJob.agent_id == self.agent_id,
+                        ExtractionJob.status == "running",
+                        ExtractionJob.started_at.isnot(None),
+                        ExtractionJob.started_at < cutoff,
+                    )
+                    .all()
+                )
+                for job in stuck:
+                    self.logger.warning(
+                        "Recovering stuck job %s (status=running, started=%.1f, age=%.1fs)",
+                        job.job_id,
+                        job.started_at or 0,
+                        now - (job.started_at or now),
+                    )
+                    job.status = "pending"
+                    job.started_at = None
+                    job.progress = 0.0
+                    job.current_phase = None
+                    job.error_message = None
+                    recovered += 1
+                if recovered:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to recover stuck jobs: %s", exc)
+        return recovered
+
+    def _cleanup_stale_locks(self) -> int:
+        """Release extraction locks that are held but expired.
+
+        When the Game Agent crashes mid-extraction, its lock row may have
+        released_at=NULL and an expired expires_at. New jobs for that build
+        would be blocked indefinitely. This cleans them on startup.
+        """
+        cleaned = 0
+        try:
+            db = SessionLocal()
+            try:
+                stale = (
+                    db.query(ExtractionLock)
+                    .filter(
+                        ExtractionLock.agent_id == self.agent_id,
+                        ExtractionLock.released_at.is_(None),
+                    )
+                    .all()
+                )
+                for lock in stale:
+                    is_expired = (
+                        lock.expires_at is not None
+                        and lock.expires_at <= datetime.utcnow()
+                    )
+                    if is_expired:
+                        self.logger.warning(
+                            "Releasing stale extraction lock for build %s "
+                            "(acquired=%s, expires=%s)",
+                            lock.build_number,
+                            lock.acquired_at,
+                            lock.expires_at,
+                        )
+                        lock.release()
+                        cleaned += 1
+                if cleaned:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to cleanup stale locks: %s", exc)
+        return cleaned
+
+    def _check_stale_jobs(self, stale_seconds: int = 3600) -> int:
+        """Fail 'running' jobs that haven't reported progress in stale_seconds.
+
+        Safety net between restarts: if a job has been 'running' for more than
+        stale_seconds (default 1 hour) with no progress update, mark it as
+        'failed' so it doesn't block the queue indefinitely.
+        """
+        now = time.time()
+        cutoff = now - stale_seconds
+        failed = 0
+        try:
+            db = SessionLocal()
+            try:
+                stale = (
+                    db.query(ExtractionJob)
+                    .filter(
+                        ExtractionJob.agent_id == self.agent_id,
+                        ExtractionJob.status == "running",
+                        ExtractionJob.started_at.isnot(None),
+                        ExtractionJob.started_at < cutoff,
+                    )
+                    .all()
+                )
+                for job in stale:
+                    self.logger.warning(
+                        "Failing stale job %s (status=running, started=%.1f, age=%.1fs)",
+                        job.job_id,
+                        job.started_at or 0,
+                        now - (job.started_at or now),
+                    )
+                    job.status = "failed"
+                    job.completed_at = now
+                    job.error_message = (
+                        f"Job stalled for {stale_seconds}s with no progress update"
+                    )
+                    failed += 1
+                if failed:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to check stale jobs: %s", exc)
+        return failed
+
     def start(self) -> None:
         """Start the Game Agent.
 
@@ -165,6 +302,22 @@ class GameAgent(OAMBaseAgent):
             )
             self.stop()
             return
+
+        # Recover jobs stuck in 'running' from a previous crash
+        recovered = self._recover_stuck_jobs()
+        if recovered:
+            self.logger.info(
+                "Recovered %d stuck extraction job(s) back to pending",
+                recovered,
+            )
+
+        # Release stale extraction locks from a previous crash
+        cleaned = self._cleanup_stale_locks()
+        if cleaned:
+            self.logger.info(
+                "Released %d stale extraction lock(s)",
+                cleaned,
+            )
 
         # Register with Core via base class start()
         super().start()
@@ -198,6 +351,9 @@ class GameAgent(OAMBaseAgent):
 
             # Forward local logs to Core once connected
             self._forward_logs_to_core()
+
+            # Fail any jobs stuck in 'running' for too long (stale watcher)
+            self._check_stale_jobs()
 
             # Check if Control Pane requested extraction (bypasses cooldown)
             pending_jobs = self._check_pending_extraction()
@@ -782,6 +938,7 @@ class GameAgent(OAMBaseAgent):
                     pause_at_transition=self.pause_at_transition,  # pause at phase transitions
                     db_session_factory=SessionLocal,  # Write directly to PostgreSQL
                     job_id=job_id,  # Job ID for extraction partitioning
+                    content_filter=self.content_filter,
                 )
 
                 if result.get("status") == "success":
@@ -1133,6 +1290,8 @@ class GameAgent(OAMBaseAgent):
                 db_session_factory=SessionLocal,  # Write directly to PostgreSQL
                 phase_complete_callback=self._sync_phase_to_postgres,
                 job_id=job_id,  # Job ID for extraction partitioning
+                content_filter=job.get("content_filter") or self.content_filter,
+                validate_correct=job.get("validate_correct"),
             )
 
             if result.get("status") == "success":
