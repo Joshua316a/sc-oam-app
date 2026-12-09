@@ -1348,21 +1348,19 @@ def run_extraction_pipeline(
                         "records_inserted": inserted,
                     },
                 )
-                # Mark Phase 1 as complete so Phase 2 dependency check passes
-                # for subsequent files in the loop
-                completed_phases.add("phase_1_metadata")
+                # Phase 1 completion is reported after the loop (all files processed),
+                # not per-file inside the loop
 
             # ── Phase 2: Content Parsing ──
             if phase_2_enabled and ("phase_2_content" not in completed_phases or validate_correct_map.get("phase_2_content", False)):
-                # Requires Phase 0 and Phase 1 to be completed first
-                # Phase 2 dependency check: phase_0_dcb AND phase_1_metadata must be complete
-                # (either in completed_phases or being re-validated)
+                # Requires Phase 0 (DCB) to be completed first.
+                # Phase 1 metadata extraction runs in parallel per-file;
+                # Phase 1 completion is reported after the loop.
                 phase_0_done = "phase_0_dcb" in completed_phases or validate_correct_map.get("phase_0_dcb", False)
-                phase_1_done = "phase_1_metadata" in completed_phases or validate_correct_map.get("phase_1_metadata", False)
-                if not phase_0_done or not phase_1_done:
+                if not phase_0_done:
                     print(
                         f"   ⚠️  Phase 2 content parsing skipped for {p4k_file.name}: "
-                        f"Phase 0 (DCB) or Phase 1 (metadata) not yet completed",
+                        f"Phase 0 (DCB) not yet completed",
                         flush=True,
                     )
                 else:
@@ -1676,6 +1674,22 @@ def run_extraction_pipeline(
     # Phase 1 (metadata) and Phase 2 (content) complete together after all p4k files processed
     if "phase_1_metadata" not in completed_phases:
         completed_phases.add("phase_1_metadata")
+        phase_status_entries.append({
+            "id": f"phase_1_metadata_{int(time.time() * 1000)}",
+            "phase_name": "phase_1_metadata",
+            "status": "completed",
+            "records_count": total_metadata,
+            "started_at": None,
+            "completed_at": time.time(),
+            "section_file": None,
+            "details": {
+                "phase": "phase_1_metadata",
+                "phase_name": "File Metadata Extraction",
+                "description": "All p4k file metadata extracted",
+                "records_count": total_metadata,
+                "files_processed": files_processed_this_run,
+            },
+        })
         if phase_complete_callback:
             try:
                 phase_complete_callback(
@@ -1697,6 +1711,21 @@ def run_extraction_pipeline(
 
     if phase_2_enabled and "phase_2_content" not in completed_phases:
         completed_phases.add("phase_2_content")
+        phase_status_entries.append({
+            "id": f"phase_2_content_{int(time.time() * 1000)}",
+            "phase_name": "phase_2_content",
+            "status": "completed",
+            "records_count": total_content,
+            "started_at": None,
+            "completed_at": time.time(),
+            "section_file": None,
+            "details": {
+                "phase": "phase_2_content",
+                "phase_name": "Content Parsing",
+                "description": "XML/socpak content parsing complete",
+                "records_count": total_content,
+            },
+        })
         if phase_complete_callback:
             try:
                 phase_complete_callback(
