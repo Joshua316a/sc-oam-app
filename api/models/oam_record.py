@@ -29,6 +29,7 @@ class OamRecord(BaseTimeStamped, Base):
     record_guid = Column(UUID(as_uuid=True), nullable=False)
     job_id = Column(String, nullable=False)
     database_tag = Column(String, nullable=True, index=True)
+    phase_id = Column(String(64), nullable=True, index=True)  # phase/sub-phase that extracted this record
     record_type = Column(String(64), nullable=False, index=True)
     item_type_id = Column(Integer, nullable=True)
     subtype_id = Column(Integer, nullable=True)
@@ -51,6 +52,7 @@ class OamRecord(BaseTimeStamped, Base):
             "record_guid": str(self.record_guid) if self.record_guid else None,
             "job_id": self.job_id,
             "database_tag": self.database_tag,
+            "phase_id": self.phase_id,
             "record_type": self.record_type,
             "item_type_id": self.item_type_id,
             "subtype_id": self.subtype_id,
