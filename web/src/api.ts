@@ -113,6 +113,22 @@ export interface ExtractionJobRequest {
   };
   // Restart mode: if True, skip phases already completed in a previous run of this job
   resume_from_completed?: boolean;
+  // Content filter: cherry-pick which content files Phase 2 should parse.
+  // Keys: path_patterns, record_types, item_type_ids, subtype_ids, sub_phases
+  content_filter?: {
+    path_patterns?: string[];
+    record_types?: string[];
+    item_type_ids?: number[];
+    subtype_ids?: number[];
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+      item_type_ids?: number[];
+      subtype_ids?: number[];
+    }>;
+  };
 }
 
 export interface ExtractionJobInfo {
@@ -140,6 +156,22 @@ export interface ExtractionJobInfo {
     phase_2_content?: boolean;
   };
   completed_phases?: string[];
+  content_filter?: {
+    path_patterns?: string[];
+    record_types?: string[];
+    item_type_ids?: number[];
+    subtype_ids?: number[];
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+      item_type_ids?: number[];
+      subtype_ids?: number[];
+    }>;
+  };
+  validate_correct?: Record<string, boolean>;
+  database_exists?: boolean;
 }
 
 export interface ExtractionJobList {
@@ -197,7 +229,7 @@ export const api = {
   async requestExtraction(
     agentId: string,
     payload: ExtractionJobRequest,
-  ): Promise<{ job_id: string; status: string; message: string }> {
+  ): Promise<{ job_id: string; status: string; message: string; database_exists?: boolean; validate_correct?: Record<string, boolean>; phase_config?: any; completed_phases?: string[] }> {
     const res = await fetch(`${API_BASE}/agents/${agentId}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
