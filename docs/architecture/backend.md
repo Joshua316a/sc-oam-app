@@ -502,6 +502,41 @@ Extraction jobs report real-time progress back to Core via `POST /agents/jobs/{j
 
 **Pause at Phase Transition:** Controlled via `PUT /api/agents/{agent_id}/config` with `pause_at_transition`. When enabled, the pipeline pauses at each section boundary waiting for the `.pause_extraction` flag file to be removed. State persists in PostgreSQL (`agent_configs` table).
 
+### Game Agent Registration Stability & Job Recovery
+
+#### Problem
+
+The Game Agent was intermittently losing registration with Core (heartbeat 404 every ~30 seconds, causing constant re-registration loops). Root cause was inconsistent state in Core's in-memory `_agents` registry — jobs stuck in `"running"` status after agent crashes were never retried because the agent only queries for `"pending"` jobs.
+
+#### Fixes
+
+| Fix | Location | Description |
+|-----|----------|-------------|
+| **Core debug logging** | `api/routes/agents.py` | Added logging to `_save_registry()`, `_load_registry()`, `_prune_stale_agents()`, `register_agent()`, `agent_heartbeat()`, `deregister_agent()`, `system_reset()` to track agent state changes |
+| **Job auto-recovery** | `agents/game_agent/game_agent.py` | On startup, transitions `running` jobs older than 30 minutes back to `pending` for retry |
+| **Stale lock cleanup** | `agents/game_agent/game_agent.py` | On startup, releases extraction locks where `released_at IS NULL` and `expires_at` has passed |
+| **Stale job watcher** | `agents/game_agent/game_agent.py` | Every 30 seconds in run loop, fails `running` jobs older than 60 minutes with no progress update |
+| **Job timeout** | `agents/game_agent/game_agent.py` | Stalled jobs marked `failed` with `error_message: "Job stalled for 3600s with no progress update"` |
+
+#### Game Agent Startup Recovery Flow
+
+1. `_recover_stuck_jobs(stale_seconds=1800)` — queries `extraction_jobs` for `status='running'` jobs older than 30 min, transitions them to `pending`
+2. `_cleanup_stale_locks()` — queries `extraction_locks` for held-but-expired locks, releases them
+3. `super().start()` — registers with Core via autodiscovery
+
+#### Current State
+
+The Game Agent maintains stable registration with heartbeats succeeding every 15 seconds with zero 404s.
+
+#### API Endpoints for Job Recovery
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `POST /api/agents/{agent_id}/extract` | POST | Request extraction; response includes `database_exists`, `validate_correct` per phase |
+| `DELETE /api/agents/jobs/{job_id}` | DELETE | Cancel a pending/running job; releases extraction lock if running |
+| `PUT /api/agents/{agent_id}/config` | PUT | Set `pause_requested: true` to pause at next phase transition |
+| `POST /api/agents/{agent_id}/resume` | POST | Clear pause flag, resume extraction |
+
 ---
 
 ### `.env` Template (continued)

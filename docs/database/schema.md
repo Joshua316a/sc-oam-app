@@ -128,6 +128,10 @@ Currently, the database stores:
 | databases_created | STRING | NULLABLE | JSON array of database paths created |
 | record_counts | STRING | NULLABLE | JSON dict of records per category |
 | pause_at_transition | BOOLEAN | DEFAULT FALSE | Per-job pause override (takes precedence over agent config for this job) |
+| phase_config | STRING | NULLABLE | JSON string of phase config dict: {"phase_0_dcb": true, "phase_1_metadata": true, "phase_2_content": false} |
+| completed_phases | STRING | NULLABLE | JSON string of list of completed phase names: ["phase_0_dcb", "phase_1_metadata"] |
+| content_filter | STRING | NULLABLE | JSON string of content filter dict for Phase 2 cherry-picking: {"sub_phases": [{"name": "...", "path_patterns": [...], "record_types": [...]}]} |
+| validate_correct | STRING | NULLABLE | JSON string of {phase: True/False} for validate/correct mode on already-completed phases |
 | created_at | DATETIME | NOT NULL | Record creation timestamp |
 | updated_at | DATETIME | NOT NULL | Last update timestamp |
 
@@ -249,6 +253,9 @@ When a database is opened, the Table Viewer queries only data belonging to that 
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | record_guid | UUID | PRIMARY KEY | GUID from Game2.dcb record (_RecordId_) |
+| job_id | STRING | NOT NULL, part of PK | Extraction job ID |
+| database_tag | STRING | INDEXED, NULLABLE | Human-readable database tag |
+| phase_id | STRING(64) | INDEXED, NULLABLE, part of PK | Phase/sub-phase that extracted this record (e.g., "phase_0_dcb") |
 | record_type | VARCHAR(64) | NOT NULL, INDEXED | Record type name (e.g., EntityClassDefinition, ItemTypeDefinition) |
 | item_type_id | INTEGER | NULLABLE | SItemDefinition type ID |
 | subtype_id | INTEGER | NULLABLE | SItemDefinition subtype ID |
@@ -263,6 +270,43 @@ When a database is opened, the Table Viewer queries only data belonging to that 
 | ingest_timestamp | TIMESTAMP WITH TIME ZONE | DEFAULT NOW() | When the record was ingested |
 | created_at | DATETIME | NOT NULL | Record creation timestamp |
 | updated_at | DATETIME | NOT NULL | Last update timestamp |
+
+Primary Key: (record_guid, job_id, phase_id)
+
+### RawEntries Table
+
+| Column | Type | Constraints | Description |
+|--------|------|-------------|-------------|
+| job_id | STRING | INDEXED, NOT NULL | Extraction job ID |
+| database_tag | STRING | INDEXED, NULLABLE | Human-readable database tag |
+| file_path | STRING | NOT NULL, INDEXED | File path inside Data.p4k |
+| phase_id | STRING(64) | INDEXED, NULLABLE, part of PK | Phase/sub-phase that extracted this record (e.g., "phase_1_metadata") |
+| compressed_size | BIGINT | DEFAULT 0 | Compressed file size |
+| file_size | BIGINT | DEFAULT 0 | Uncompressed file size |
+| source_file | STRING | INDEXED, NULLABLE | Source archive filename |
+| created_at | DATETIME | NOT NULL | Record creation timestamp |
+| updated_at | DATETIME | NOT NULL | Last update timestamp |
+
+Primary Key: (file_path, source_file, job_id, phase_id)
+
+### ParsedContent Table
+
+| Column | Type | Constraints | Description |
+|--------|------|-------------|-------------|
+| job_id | STRING | INDEXED, NOT NULL | Extraction job ID |
+| database_tag | STRING | INDEXED, NULLABLE | Human-readable database tag |
+| file_path | STRING | NOT NULL, INDEXED | File path inside Data.p4k |
+| phase_id | STRING(64) | INDEXED, NULLABLE, part of PK | Phase/sub-phase that extracted this record (e.g., "Vehicles - Models", "Audio") |
+| content_type | STRING | INDEXED, NULLABLE | Content type (e.g., "xml", "socpak") |
+| root_tag | STRING | NULLABLE | XML root element tag |
+| element_count | INTEGER | DEFAULT 0 | Number of XML elements |
+| content_length | INTEGER | DEFAULT 0 | Content length in bytes |
+| parse_error | STRING | NULLABLE | Error message if parsing failed |
+| extracted_fields | JSONB | DEFAULT {} | Extracted structured fields, includes `_sub_phase` key |
+| created_at | DATETIME | NOT NULL | Record creation timestamp |
+| updated_at | DATETIME | NOT NULL | Last update timestamp |
+
+Primary Key: (file_path, job_id, phase_id)
 
 ### Per-Agent Database Schemas
 

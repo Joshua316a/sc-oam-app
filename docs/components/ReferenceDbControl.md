@@ -81,6 +81,88 @@ The landing page displays a command menu with 6 cards:
 | Log Viewer | 📋 | `RefDbLogViewerControl` | View extraction job logs |
 | Phase Status | 📊 | `RefDbPhaseStatusControl` | View extraction phase status log |
 
+## Create Database Page (`RefDbCreateControl`)
+
+### Component Structure
+
+`RefDbCreateControl.tsx` handles agent/environment/build selection, phase/sub-phase configuration, and extraction triggering. It holds shared state for:
+
+- `agents`, `builds`, `jobs` (from Core API)
+- Selected agent/environment/build filters
+- Phase configuration (`phaseConfig`): `phase_0_dcb`, `phase_1_metadata`, `phase_2_content`
+- Content filter (`contentFilter`): `path_patterns`, `record_types`, `item_type_ids`, `subtype_ids`, `sub_phases`
+- Resume behavior (`resumeFromCompleted`)
+- Database state: `databaseExists`, `validateCorrect`
+- Job operation state: `cancellingJobs`, `pausingJobs`
+- Request message/error state
+
+### Phase Dependency Enforcement
+
+Phase checkboxes enforce dependencies at the UI level:
+
+| Checkbox | Dependency | Behavior |
+|----------|-----------|----------|
+| Phase 0: DCB | None | Can be checked independently |
+| Phase 1: Metadata | Phase 0 | Disabled unless Phase 0 checked; unchecking Phase 0 auto-unchecks Phase 1 & 2 |
+| Phase 2: Content | Phase 0 + Phase 1 | Disabled unless both Phase 0 and Phase 1 checked; unchecking Phase 1 auto-unchecks Phase 2 |
+
+### Cancel / Pause Buttons
+
+Extraction jobs in `pending` or `running` status show action buttons in the Actions column:
+
+| Button | Color | Applies To | Backend Endpoint | Action |
+|--------|-------|-----------|-----------------|--------|
+| **Cancel** | Red (`#d32f2f`) | pending, running | `DELETE /api/agents/jobs/{job_id}` | Marks job `cancelled`, releases extraction lock |
+| **Pause** | Orange (`#f57c00`) | running | `PUT /api/agents/{agent_id}/config` | Sets `pause_requested: true`, agent pauses at next phase transition |
+
+Buttons show a loading state ("Cancelling…" / "Pausing…") while the request is in flight.
+
+### Recently Completed / Failed Section
+
+Below "Extractions In Progress", a conditional section renders when there are jobs with status `completed` or `failed` where `completed_at` is within the last 15 minutes (900 seconds). Failed jobs have a subtle red-tinted background (`#3a1a1a22`). The section header reads **"Recently Completed / Failed (last 15 min)"**.
+
+### Phase Status Indicators
+
+When a database exists for the selected build, each phase checkbox shows a validation indicator:
+- Green checkmark text `(validated)` — phase was already completed and validated
+- Orange warning text `(needs validate)` — phase needs re-validation
+
+### Extraction Request Payload
+
+The `POST /api/agents/{agent_id}/extract` request body includes:
+
+```json
+{
+  "environment": "LIVE",
+  "build_number": 12913470,
+  "force": false,
+  "phase_config": {
+    "phase_0_dcb": true,
+    "phase_1_metadata": true,
+    "phase_2_content": true
+  },
+  "resume_from_completed": false,
+  "content_filter": {
+    "sub_phases": [
+      {
+        "name": "Vehicles - Models",
+        "enabled": true,
+        "path_patterns": ["*/Vehicles/*/*.cgf", "*/Vehicles/*/*.dds"],
+        "record_types": []
+      },
+      {
+        "name": "Audio",
+        "enabled": true,
+        "path_patterns": ["*/Sounds/*", "*.wem"],
+        "record_types": []
+      }
+    ]
+  }
+}
+```
+
+Response includes `database_exists`, `validate_correct`, `phase_config`, and `completed_phases` for UI state management.
+
 ---
 
 ## State Management

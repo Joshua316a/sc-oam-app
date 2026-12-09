@@ -1,7 +1,7 @@
 # Extraction Feature Documentation
 
-**Version:** 1.1  
-**Date:** 2026-11-26  
+**Version:** 1.2  
+**Date:** 2026-12-08  
 **Project:** sc-oam-app  
 **Status:** Complete  
 
@@ -10,6 +10,278 @@
 ## Overview
 
 The Extraction feature provides control over Game Agent extraction pipelines per environment. Users can request extraction, monitor job status, manage extracted databases, and perform system-wide resets through the Reference DB Control pane.
+
+## Pipeline Order & Phase Selection
+
+The Star Citizen client does **not** scan `Data.p4k` to discover what exists. It loads `Game2.dcb` (the DataCore database) first, reads GUID-keyed records that contain literal path strings, and only then resolves those paths into `Data.p4k` entries. OAM mirrors this order:
+
+| Phase | Table | Description |
+|-------|-------|-------------|
+| **Phase 0** | `oam_records` | Parse `Game2.dcb` from within `Data.p4k` — extract GUID-keyed DataCore records (identifiers + path fields) **before** Data.p4k resolution |
+| **Phase 1** | `raw_entries` | Scan `Data.p4k` — capture file metadata (path, sizes, source archive) for every entry |
+| **Phase 2** | `parsed_content` | Content parsing — open XML/socpak files identified via DCB path resolution and extract structured data |
+
+### Phase Dependency Rules
+
+1. **Phase 0 (DCB)** has no dependencies — runs first
+2. **Phase 1 (Metadata)** requires Phase 0 to complete
+3. **Phase 2 (Content)** requires Phase 0 AND Phase 1 to complete
+
+If a phase is checked in the UI but its dependencies haven't completed, it will **not** run — the pipeline enforces ordering automatically.
+
+## Phase 2 Sub-Phase Cherry-Picking
+
+### Overview
+
+Phase 2 content parsing supports **sub-phase cherry-picking** — instead of parsing every XML/socpak file in an archive, users can select specific sub-phases to target the most crucial data. Each sub-phase is backed by DCB record-type filtering (from Phase 0's Game2.dcb records) plus glob path-pattern matching.
+
+### Sub-Phase Templates
+
+| Sub-Phase | Description | Path Patterns | DCB Record Types |
+|-----------|-------------|---------------|------------------|
+| **Inventory Items** | Item definitions, components, ammo, consumables | `*/Items/*`, `*/Inventory/*` | ItemTypeDefinition, AmmoDefinition, ComponentDefinition |
+| **Vehicles – Parameters** | Vehicle specs, stats, handling data (no model files) | `*/Vehicles/*`, `*/Spaceships/*/data.xml` | VehicleDefinition, ShipDefinition |
+| **Vehicles – Models** | Vehicle geometry, textures, materials (.cgf, .dds, .skinm) | `*/Vehicles/*/*.cgf`, `*/Vehicles/*/*.dds`, `*/Vehicles/*/*.skinm`, `*/Spaceships/*/*.cgf`, `*/Spaceships/*/*.dds` | (path-based) |
+| **Audio** | Sound effects, music, voice (.wem, .wav) | `*/Sounds/*`, `*/Audio/*`, `*.wem`, `*.wav` | (path-based) |
+| **Characters** | Character definitions, clothing, armor | `*/Characters/*`, `*/Items/Armor/*`, `*/Items/Clothing/*` | |
+| **Weapons** | Weapon definitions, attachments, ammo | `*/Items/Weapons/*`, `*/Weapons/*` | |
+
+### How Sub-Phase Filtering Works
+
+1. **Phase 0 (DCB)** runs first, populating `oam_records` with GUID → record_type → p4k_path mappings
+2. **Phase 2** queries `oam_records` for records matching each sub-phase's DCB filters (record_type, item_type_id, subtype_id)
+3. Matching `p4k_path` values form the allow-list for content parsing
+4. Each XML/socpak file is checked against both DCB paths and glob path patterns
+5. Parsed records are tagged with `phase_id` = sub-phase name and `_sub_phase` in `extracted_fields`
+
+### Keep Models/Audio Separate
+
+Models (.cgf) and Audio (.wem/.wav) are kept in separate sub-phases so users can extract vehicle parameters without the multi-gigabyte model files, or extract audio without any vehicle data.
+
+## phase_id Field
+
+### Purpose
+
+Each extracted record now carries a `phase_id` field identifying which phase/sub-phase extracted it. This enables:
+- **Query by sub-phase**: `SELECT * FROM parsed_content WHERE phase_id = 'Vehicles - Models'`
+- **Delete/re-process single phase**: `DELETE FROM parsed_content WHERE phase_id = 'Audio'` then re-extract just audio
+- **Data lineage**: Know exactly which sub-phase produced each parsed record (also stored in `extracted_fields._sub_phase`)
+- **Validate/correct per phase**: Re-run validation on just one sub-phase without touching others
+
+### phase_id Values by Phase
+
+| Phase | phase_id Value | Table |
+|-------|---------------|-------|
+| Phase 0: DCB Parsing | `phase_0_dcb` | `oam_records` |
+| Phase 1: File Metadata | `phase_1_metadata` | `raw_entries` |
+| Phase 2: No sub-phase selected | `phase_2_content` | `parsed_content` |
+| Phase 2: Sub-phase selected | Sub-phase name (e.g., `Vehicles - Models`) | `parsed_content` |
+
+### Table Columns with phase_id
+
+| Table | Column | Type | Part of Composite PK | Indexed |
+|-------|--------|------|---------------------|---------|
+| `raw_entries` | `phase_id` | VARCHAR(64) | ✅ Yes | ✅ Yes |
+| `parsed_content` | `phase_id` | VARCHAR(64) | ✅ Yes | ✅ Yes |
+| `oam_records` | `phase_id` | VARCHAR(64) | ✅ Yes | ✅ Yes |
+
+## Job Recovery & OOM Mitigation
+
+### Stuck Job Recovery
+
+Jobs stuck in `"running"` status after a Game Agent crash are never retried because the agent only queries for `"pending"` jobs. On startup, the Game Agent now:
+
+1. **Recover stuck jobs**: Transitions `running` jobs older than 30 minutes back to `pending` for retry
+2. **Cleanup stale locks**: Releases extraction locks where `released_at IS NULL` and `expires_at` has passed
+
+### Stale Job Watcher
+
+During each run cycle (every 30 seconds), the Game Agent fails `"running"` jobs older than 60 minutes with no progress update:
+```python
+job.status = "failed"
+job.completed_at = now
+job.error_message = "Job stalled for 3600s with no progress update"
+```
+
+### OOM Prevention (Chunked Processing)
+
+The Phase 1 file metadata parser (`parse_p4k_archive_streaming`) uses chunked processing:
+
+| Technique | Default | Purpose |
+|-----------|---------|---------|
+| `commit_every` | 1,000 records | Smaller batches reduce peak memory |
+| `db.expunge_all()` | After each commit | Clears SQLAlchemy identity map to prevent unbounded growth |
+| `MemoryError` handling | Caught + rollback | Graceful degradation instead of crash |
+| `IntegrityError` handling | Caught + rollback | Duplicate entries on resume don't kill the job |
+| `psycopg2.OperationalError` | Caught + rollback | Connection errors don't crash the pipeline |
+
+## Create Database Page UI
+
+### Cancel / Pause Buttons
+
+On the **Create Database** page (`/control/create`), extraction jobs in `pending` or `running` status show:
+
+| Button | Color | Applies To | Action |
+|--------|-------|-----------|--------|
+| **Cancel** | Red | pending, running | Calls `DELETE /api/agents/jobs/{job_id}`, releases extraction lock |
+| **Pause** | Orange | running | Sets `pause_requested: true` via `PUT /api/agents/{agent_id}/config` |
+
+Buttons show a loading state ("Cancelling…" / "Pausing…") while the request is in flight.
+
+### Recently Completed / Failed Section
+
+Below "Extractions In Progress", a new section shows jobs with status `completed` or `failed` where `completed_at` is within the last 15 minutes (900 seconds). Failed jobs have a subtle red-tinted background. The section only renders when there are recent jobs to show.
+
+### Phase Dependency UI
+
+Phase checkboxes enforce dependencies at the UI level:
+- **Phase 1** checkbox is disabled unless Phase 0 is checked
+- **Phase 2** checkbox is disabled unless Phase 0 AND Phase 1 are checked
+- Unchecking Phase 0 auto-unchecks Phases 1 & 2
+- Unchecking Phase 1 auto-unchecks Phase 2
+- Existing phase state is shown with green checkmark (validated) or orange warning (needs validate)
+
+## Game Agent Heartbeat & Registration Stability
+
+### Background
+
+The Game Agent was intermittently losing registration with Core (heartbeat 404 every ~30 seconds, causing constant re-registration loops). Root cause was inconsistent state in Core's in-memory `_agents` registry.
+
+### Fixes
+
+1. **Core backend debug logging**: Added logging to `_save_registry()`, `_load_registry()`, `_prune_stale_agents()`, `register_agent()`, `agent_heartbeat()`, `deregister_agent()`, `system_reset()` to track agent state changes
+2. **Job auto-recovery**: Game Agent recovers stuck `running` jobs on startup
+3. **Lock cleanup**: Game Agent releases stale extraction locks on startup
+
+### Current State
+
+The Game Agent now maintains stable registration with heartbeats succeeding every 15 seconds with zero 404s.
+
+## Database Fingerprinting
+
+Each extracted database is tagged with: `{release_version}-{environment}-{build_number}` (e.g., `4.10.3-LIVE-12913470`).
+
+**Same tag → block re-extraction** unless the build number is newer than the existing tagged build.
+
+**Why:** Multiple Game Agents on the same host (or across hosts with the same build) would otherwise each extract and register the same database repeatedly. The tag uses the build version resolution from `core_lib/patch_notes.py` to group databases by release.
+
+## Database Count Cap
+
+**Maximum databases across ALL environments:** `OAM_MAX_DATABASES` (default: 10).
+
+When the cap is exceeded and a new database is registered, the oldest database (by `extracted_at`) is pruned to make room.
+
+**Why:** Extracted databases are sizeable (hundreds of MBs to GBs). Without a cap, unbounded extraction would exhaust disk space.
+
+## UI Features
+
+### Reference DB Control Pane (`/control`)
+
+The Extraction Control pane provides:
+
+| Feature | Description |
+|---------|-------------|
+| **Connected Game Agents** | List of running Game Agents with environments |
+| **Auto-extract toggle** | Toggle auto-extraction per environment/build |
+| **Extract Now** | Trigger immediate extraction for an environment |
+| **Database Management** | View, load, delete databases per build |
+| **Extraction Job Log** | View job history with status and record counts |
+| **🔍 Database Table Browser** | Browse extracted database tables in read-only grid view |
+| **🗑️ System Reset** | Clear all data (destructive, confirmation required) |
+| **❌ Cancel / ⏸️ Pause Buttons** | Cancel pending/running jobs, pause running jobs |
+| **📋 Recently Completed/Failed** | Show jobs from last 15 minutes |
+
+### Environment Card
+
+Each environment card shows:
+- Environment name (OLD, LIVE, PTU, etc.)
+- Build number and release version
+- Auto-extract toggle (on/off)
+- "Extract Now" button
+- Databases list with Load/Delete buttons
+- Last job status
+
+## Example: Extracting LIVE Build 12913470 with Sub-Phases
+
+```bash
+curl -sk -X POST http://localhost:8000/api/agents/gameagnt-host/extract \
+  -H "Content-Type: application/json" \
+  -d '{
+    "environment":"LIVE",
+    "build_number":12913470,
+    "force":true,
+    "phase_config":{"phase_0_dcb":true,"phase_1_metadata":true,"phase_2_content":true},
+    "content_filter":{
+      "sub_phases":[
+        {"name":"Vehicles - Models","enabled":true,"path_patterns":["*/Vehicles/*/*.cgf","*/Vehicles/*/*.dds"]},
+        {"name":"Audio","enabled":true,"path_patterns":["*/Sounds/*","*.wem"]}
+      ]
+    }
+  }'
+```
+
+Response:
+```json
+{
+  "status": "accepted",
+  "job_id": "extract-xxxxxxxxxx",
+  "agent_id": "gameagnt-host",
+  "environment": "LIVE",
+  "build_number": 12913470,
+  "pause_at_transition": false,
+  "phase_config": {"phase_0_dcb": true, "phase_1_metadata": true, "phase_2_content": true},
+  "completed_phases": [],
+  "validate_correct": {},
+  "database_exists": false,
+  "content_filter": {
+    "sub_phases": [
+      {"name": "Vehicles - Models", "enabled": true, "path_patterns": ["*/Vehicles/*/*.cgf", "*/Vehicles/*/*.dds"]},
+      {"name": "Audio", "enabled": true, "path_patterns": ["*/Sounds/*", "*.wem"]}
+    ]
+  },
+  "message": "Extraction job extract-xxxxxxxxxx created for agent gameagnt-host on LIVE"
+}
+```
+
+## Verification Checklist
+
+- [ ] Game Agent registers with Core after startup
+- [ ] Builds discovered and registered (OLD, LIVE)
+- [ ] Extraction job can be triggered via Control Pane
+- [ ] Extraction completes and databases are registered
+- [ ] Databases tagged with correct format (`{release_version}-{environment}-{build_number}`)
+- [ ] System Reset clears all data
+- [ ] Serial extraction lock prevents concurrent extraction
+- [ ] Per-job `pause_at_transition` override takes precedence over agent config when set
+- [ ] Phase 0: Game2.dcb parsed from within Data.p4k (117,709 records for LIVE)
+- [ ] DCB records synced to PostgreSQL `oam_records` table
+- [ ] DCB `__path` → P4K `file_path` path resolution (prefix transformation applied)
+- [ ] Phase 2 sub-phases: cherry-pick content (Vehicles Models, Audio, etc.)
+- [ ] `phase_id` field present on all extracted records
+- [ ] Cancel button cancels pending/running jobs
+- [ ] Pause button pauses running jobs at next phase transition
+- [ ] Stuck `running` jobs recovered on Game Agent startup
+- [ ] Stale extraction locks cleaned up on startup
+
+---
+
+## Related Documentation
+
+- [FeatureGrid Component](../FeatureGrid/FeatureGrid.md)
+- [FeatureCard Component](../FeatureCard/FeatureCard.tsx)
+- [FeatureGrid Data Flow](../FeatureGrid/FeatureGrid.md)
+- [Deployment Architecture](../architecture/deployment.md)
+- [QA Deployment Guide](../deployment/qa.md)
+- [DCB Entry Point & Identifier Flow](../architecture/spec-dcb-entry-and-identifier-flow.md)
+- [Extraction Progress Reporting](../architecture/extraction-progress-reporting-pattern.md)
+- [Database Schema](../database/schema.md)
+- [ReferenceDbControl Component](../components/ReferenceDbControl.md)
+
+---
+
+## Last Updated
+
+2026-12-08
 
 ## Feature Details
 
