@@ -118,6 +118,10 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
           listExtractionJobs().catch(() => ({ jobs: [] })),
         ]);
         setAgents(agentRes.agents || []);
+        const gameAgentsList = (agentRes.agents || []).filter(
+          (a: any) => a.agent_type === 'gameagnt'
+        );
+        setGameAgents(gameAgentsList);
         setBuilds(buildRes.builds || []);
         setJobs(jobRes.jobs || []);
       } catch (err) {
