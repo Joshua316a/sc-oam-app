@@ -33,6 +33,10 @@ class ExtractionJob(BaseTimeStamped, Base):
     record_counts = Column(String, nullable=True)  # JSON string of dict
     pause_at_transition = Column(Boolean, default=False, nullable=False)  # per-job pause override
     db_lock = Column(Boolean, default=False, nullable=False)  # lock flag: True = block new DB creation for this env/build
+    phase_config = Column(String, nullable=True)  # JSON string of phase config dict: {"phase_0_dcb": true, "phase_1_metadata": true, "phase_2_content": false}
+    completed_phases = Column(String, nullable=True)  # JSON string of list of completed phase names: ["phase_0_dcb", "phase_1_metadata"]
+    content_filter = Column(String, nullable=True)  # JSON string of content filter dict for Phase 2 cherry-picking
+    validate_correct = Column(String, nullable=True)  # JSON string of {phase: True/False} for validate/correct mode
 
     def to_dict(self) -> dict:
         import json
@@ -56,4 +60,8 @@ class ExtractionJob(BaseTimeStamped, Base):
             "record_counts": json.loads(self.record_counts) if self.record_counts else {},
             "pause_at_transition": self.pause_at_transition,
             "db_lock": self.db_lock,
+            "phase_config": json.loads(self.phase_config) if self.phase_config else {},
+            "completed_phases": json.loads(self.completed_phases) if self.completed_phases else [],
+            "content_filter": json.loads(self.content_filter) if self.content_filter else {},
+            "validate_correct": json.loads(self.validate_correct) if self.validate_correct else {},
         }

@@ -96,12 +96,39 @@ export interface ExtractionDatabaseInfo {
   phase_status?: ExtractionPhaseStatus[];
   database_tag?: string;
   job_id?: string;
+  enabled?: boolean;
 }
 
 export interface ExtractionJobRequest {
   environment: string;
   build_number?: number;
   force?: boolean;
+  pause_at_transition?: boolean;
+  // Phase configuration: which phases to run. Order is enforced: phase_0_dcb -> phase_1_metadata -> phase_2_content.
+  // If not specified, defaults to phase_0_dcb + phase_1_metadata.
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  // Restart mode: if True, skip phases already completed in a previous run of this job
+  resume_from_completed?: boolean;
+  // Content filter: cherry-pick which content files Phase 2 should parse.
+  // Keys: path_patterns, record_types, item_type_ids, subtype_ids, sub_phases
+  content_filter?: {
+    path_patterns?: string[];
+    record_types?: string[];
+    item_type_ids?: number[];
+    subtype_ids?: number[];
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+      item_type_ids?: number[];
+      subtype_ids?: number[];
+    }>;
+  };
 }
 
 export interface ExtractionJobInfo {
@@ -123,6 +150,28 @@ export interface ExtractionJobInfo {
   databases_created: string[];
   record_counts: Record<string, number>;
   phase_status?: ExtractionPhaseStatus[];
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  completed_phases?: string[];
+  content_filter?: {
+    path_patterns?: string[];
+    record_types?: string[];
+    item_type_ids?: number[];
+    subtype_ids?: number[];
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+      item_type_ids?: number[];
+      subtype_ids?: number[];
+    }>;
+  };
+  validate_correct?: Record<string, boolean>;
+  database_exists?: boolean;
 }
 
 export interface ExtractionJobList {
@@ -180,7 +229,7 @@ export const api = {
   async requestExtraction(
     agentId: string,
     payload: ExtractionJobRequest,
-  ): Promise<{ job_id: string; status: string; message: string }> {
+  ): Promise<{ job_id: string; status: string; message: string; database_exists?: boolean; validate_correct?: Record<string, boolean>; phase_config?: any; completed_phases?: string[] }> {
     const res = await fetch(`${API_BASE}/agents/${agentId}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -262,8 +262,8 @@ async def rsi_logout(rsi_auth: RSIAuthManager = Depends(get_rsi_auth)) -> Dict[s
 
 # ─── Google OAuth 2.0 ─────────────────────────────────────────────────
 
-GOOGLE_CLIENT_ID = "YOUR_GOOGLE_CLIENT_ID"
-GOOGLE_CLIENT_SECRET = "YOUR_GOOGLE_CLIENT_SECRET"
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "YOUR_GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "YOUR_GOOGLE_CLIENT_SECRET")
 GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/api/auth/google/callback")
 
 # ── Google OAuth Credential Vault ──────────────────────────────────────

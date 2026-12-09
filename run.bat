@@ -141,6 +141,17 @@ if not "%GAME_DATA%"=="" (
     echo Game Agent will scan this path on startup for SC environments
 )
 
+:: ── Protection: Warn if Game Agent container is already running ----------
+if /i "%AGENT%"=="gameagnt" if not "%ENVIRONMENT%"=="" (
+    docker ps --format "{{.Names}}" 2>nul | findstr "game-agent" >nul 2>&1
+    if not errorlevel 1 (
+        echo.
+        echo ^⚠️^  Warning: Game Agent container appears to be running.
+        echo   Stop it first if it is for %ENVIRONMENT%.
+        echo.
+    )
+)
+
 :: Export environment variables for docker compose
 set SERVICE_BASE_PORT=%BASE_PORT%
 set SERVICE_FRONTEND_PORT=%FRONTEND_PORT%

@@ -23,6 +23,7 @@ class RawEntry(BaseTimeStamped, Base):
     job_id = Column(String, nullable=False, index=True)
     database_tag = Column(String, nullable=True, index=True)
     file_path = Column(String, nullable=False, index=True)
+    phase_id = Column(String(64), nullable=True, index=True)  # phase/sub-phase that extracted this record
     compressed_size = Column(BigInteger, default=0, nullable=False)
     file_size = Column(BigInteger, default=0, nullable=False)
     source_file = Column(String, nullable=True, index=True)
@@ -36,6 +37,7 @@ class RawEntry(BaseTimeStamped, Base):
             "job_id": self.job_id,
             "database_tag": self.database_tag,
             "file_path": self.file_path,
+            "phase_id": self.phase_id,
             "compressed_size": self.compressed_size,
             "file_size": self.file_size,
             "source_file": self.source_file,
@@ -60,6 +62,7 @@ class ParsedContent(BaseTimeStamped, Base):
     job_id = Column(String, nullable=False, index=True)
     database_tag = Column(String, nullable=True, index=True)
     file_path = Column(String, nullable=False, index=True)
+    phase_id = Column(String(64), nullable=True, index=True)  # phase/sub-phase that extracted this record
     content_type = Column(String, nullable=True, index=True)
     root_tag = Column(String, nullable=True)
     element_count = Column(Integer, default=0, nullable=False)
@@ -76,6 +79,7 @@ class ParsedContent(BaseTimeStamped, Base):
             "job_id": self.job_id,
             "database_tag": self.database_tag,
             "file_path": self.file_path,
+            "phase_id": self.phase_id,
             "content_type": self.content_type,
             "root_tag": self.root_tag,
             "element_count": self.element_count,

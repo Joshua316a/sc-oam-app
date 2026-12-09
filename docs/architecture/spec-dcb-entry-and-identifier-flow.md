@@ -111,6 +111,10 @@ Selects open strategy order in both `OpenPack` and the FOpen dispatcher:
 - **SItemDefinition properties** (Type, SubType, Size, Grade, Manufacturer, Tags)
 - **Path strings** (resolved against Data.p4k)
 - **Handle tags** (0x0F, 0xFF, Untagged)
+- **phase_id** (VARCHAR(64)) — identifies which phase/sub-phase extracted the record:
+  - Phase 0 (DCB): `phase_0_dcb`
+  - Phase 1 (Metadata): `phase_1_metadata`
+  - Phase 2 (Content): `phase_2_content` or sub-phase name (e.g., `Vehicles - Models`, `Audio`)
 
 ### 5.2 Exclude from Storage
 
@@ -123,7 +127,10 @@ Selects open strategy order in both `OpenPack` and the FOpen dispatcher:
 
 ```sql
 CREATE TABLE oam_records (
-    record_guid UUID PRIMARY KEY,
+    record_guid UUID NOT NULL,
+    job_id VARCHAR NOT NULL,
+    database_tag VARCHAR,
+    phase_id VARCHAR(64),
     record_type VARCHAR(64) NOT NULL,
     item_type_id INTEGER,
     subtype_id INTEGER,
@@ -135,8 +142,37 @@ CREATE TABLE oam_records (
     p4k_entry_hash VARCHAR(64),
     handle_tag VARCHAR(8),
     is_valid BOOLEAN DEFAULT TRUE,
-    ingest_timestamp TIMESTAMP DEFAULT NOW()
+    ingest_timestamp TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    PRIMARY KEY (record_guid, job_id, phase_id)
 );
+```
+
+Primary key is composite `(record_guid, job_id, phase_id)` — the same DataCore GUID can exist across different extraction jobs, phases, and builds.
+
+### 5.4 Sub-Phase Classification
+
+Phase 2 content parsing supports **sub-phase cherry-picking**. Instead of parsing every XML/socpak file, users select specific sub-phases:
+
+| Sub-Phase | Description | phase_id Value |
+|-----------|-------------|---------------|
+| Inventory Items | Item definitions, components, ammo, consumables | `Inventory Items` |
+| Vehicles – Parameters | Vehicle specs, stats, handling data | `Vehicles - Parameters` |
+| Vehicles – Models | Vehicle geometry, textures, materials | `Vehicles - Models` |
+| Audio | Sound effects, music, voice | `Audio` |
+| Characters | Character definitions, clothing, armor | `Characters` |
+| Weapons | Weapon definitions, attachments, ammo | `Weapons` |
+
+Each parsed record is tagged with `phase_id` = sub-phase name and `_sub_phase` in `extracted_fields`. This enables querying by sub-phase:
+
+```sql
+-- All vehicle model records
+SELECT * FROM parsed_content WHERE phase_id = 'Vehicles - Models';
+
+-- All audio records
+SELECT * FROM parsed_content WHERE phase_id = 'Audio';
+
+-- Delete and re-extract just one sub-phase
+DELETE FROM parsed_content WHERE phase_id = 'Vehicles - Models';
 ```
 
 ---

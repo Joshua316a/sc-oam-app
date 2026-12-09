@@ -30,6 +30,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.request import Request, urlopen
@@ -55,6 +56,8 @@ from core_lib.game_root import (
     _has_mandatory_sc_files,
 )
 from api.services.extraction import run_extraction_pipeline
+from api.models.extraction_job import ExtractionJob
+from api.models.extraction_lock import ExtractionLock
 
 # ─── Constants ──────────────────────────────────────────────────────────
 
@@ -118,6 +121,7 @@ class GameAgent(OAMBaseAgent):
         self.extraction_cooldown = EXTRACTION_COOLDOWN_SECONDS
         self.pause_at_transition: bool = False
         self.last_extraction: float = 0.0
+        self.content_filter: Optional[Dict[str, Any]] = None
 
         # ── Track last known .p4k file states (for change detection) ──
         self._last_p4k_states: Dict[str, float] = {}  # filepath -> mtime
@@ -143,6 +147,139 @@ class GameAgent(OAMBaseAgent):
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
+    # ── Startup Recovery ──────────────────────────────────────────
+
+    def _recover_stuck_jobs(self, stale_seconds: int = 1800) -> int:
+        """Transition old 'running' jobs back to 'pending' so they can be retried.
+
+        Jobs left in 'running' status after a Game Agent crash are never
+        retried because _check_pending_extraction() only queries for
+        'pending' jobs. This runs on every Game Agent startup to rescue
+        orphaned jobs.
+        """
+        now = time.time()
+        cutoff = now - stale_seconds
+        recovered = 0
+        try:
+            db = SessionLocal()
+            try:
+                stuck = (
+                    db.query(ExtractionJob)
+                    .filter(
+                        ExtractionJob.agent_id == self.agent_id,
+                        ExtractionJob.status == "running",
+                        ExtractionJob.started_at.isnot(None),
+                        ExtractionJob.started_at < cutoff,
+                    )
+                    .all()
+                )
+                for job in stuck:
+                    self.logger.warning(
+                        "Recovering stuck job %s (status=running, started=%.1f, age=%.1fs)",
+                        job.job_id,
+                        job.started_at or 0,
+                        now - (job.started_at or now),
+                    )
+                    job.status = "pending"
+                    job.started_at = None
+                    job.progress = 0.0
+                    job.current_phase = None
+                    job.error_message = None
+                    recovered += 1
+                if recovered:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to recover stuck jobs: %s", exc)
+        return recovered
+
+    def _cleanup_stale_locks(self) -> int:
+        """Release extraction locks that are held but expired.
+
+        When the Game Agent crashes mid-extraction, its lock row may have
+        released_at=NULL and an expired expires_at. New jobs for that build
+        would be blocked indefinitely. This cleans them on startup.
+        """
+        cleaned = 0
+        try:
+            db = SessionLocal()
+            try:
+                stale = (
+                    db.query(ExtractionLock)
+                    .filter(
+                        ExtractionLock.agent_id == self.agent_id,
+                        ExtractionLock.released_at.is_(None),
+                    )
+                    .all()
+                )
+                for lock in stale:
+                    is_expired = (
+                        lock.expires_at is not None
+                        and lock.expires_at <= datetime.utcnow()
+                    )
+                    if is_expired:
+                        self.logger.warning(
+                            "Releasing stale extraction lock for build %s "
+                            "(acquired=%s, expires=%s)",
+                            lock.build_number,
+                            lock.acquired_at,
+                            lock.expires_at,
+                        )
+                        lock.release()
+                        cleaned += 1
+                if cleaned:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to cleanup stale locks: %s", exc)
+        return cleaned
+
+    def _check_stale_jobs(self, stale_seconds: int = 3600) -> int:
+        """Fail 'running' jobs that haven't reported progress in stale_seconds.
+
+        Safety net between restarts: if a job has been 'running' for more than
+        stale_seconds (default 1 hour) with no progress update, mark it as
+        'failed' so it doesn't block the queue indefinitely.
+        """
+        now = time.time()
+        cutoff = now - stale_seconds
+        failed = 0
+        try:
+            db = SessionLocal()
+            try:
+                stale = (
+                    db.query(ExtractionJob)
+                    .filter(
+                        ExtractionJob.agent_id == self.agent_id,
+                        ExtractionJob.status == "running",
+                        ExtractionJob.started_at.isnot(None),
+                        ExtractionJob.started_at < cutoff,
+                    )
+                    .all()
+                )
+                for job in stale:
+                    self.logger.warning(
+                        "Failing stale job %s (status=running, started=%.1f, age=%.1fs)",
+                        job.job_id,
+                        job.started_at or 0,
+                        now - (job.started_at or now),
+                    )
+                    job.status = "failed"
+                    job.completed_at = now
+                    job.error_message = (
+                        f"Job stalled for {stale_seconds}s with no progress update"
+                    )
+                    failed += 1
+                if failed:
+                    db.commit()
+            finally:
+                db.close()
+        except Exception as exc:
+            self.logger.warning("Failed to check stale jobs: %s", exc)
+        return failed
+
     def start(self) -> None:
         """Start the Game Agent.
 
@@ -165,6 +302,22 @@ class GameAgent(OAMBaseAgent):
             )
             self.stop()
             return
+
+        # Recover jobs stuck in 'running' from a previous crash
+        recovered = self._recover_stuck_jobs()
+        if recovered:
+            self.logger.info(
+                "Recovered %d stuck extraction job(s) back to pending",
+                recovered,
+            )
+
+        # Release stale extraction locks from a previous crash
+        cleaned = self._cleanup_stale_locks()
+        if cleaned:
+            self.logger.info(
+                "Released %d stale extraction lock(s)",
+                cleaned,
+            )
 
         # Register with Core via base class start()
         super().start()
@@ -198,6 +351,9 @@ class GameAgent(OAMBaseAgent):
 
             # Forward local logs to Core once connected
             self._forward_logs_to_core()
+
+            # Fail any jobs stuck in 'running' for too long (stale watcher)
+            self._check_stale_jobs()
 
             # Check if Control Pane requested extraction (bypasses cooldown)
             pending_jobs = self._check_pending_extraction()
@@ -782,20 +938,23 @@ class GameAgent(OAMBaseAgent):
                     pause_at_transition=self.pause_at_transition,  # pause at phase transitions
                     db_session_factory=SessionLocal,  # Write directly to PostgreSQL
                     job_id=job_id,  # Job ID for extraction partitioning
+                    content_filter=self.content_filter,
                 )
 
                 if result.get("status") == "success":
-                    total_records = result.get("total_metadata_records", 0)
+                    total_metadata = result.get("total_metadata_records", 0)
+                    total_content = result.get("total_content_records", 0)
+                    total_dcb = result.get("total_dcb_records", 0)
                     all_results["environments"][env] = {
                         "status": "success",
                         "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                        "total_records": total_records,
+                        "total_records": total_metadata,
                         "databases_created": result.get("databases_created", {}),
                     }
                     all_results["total_p4k_files"] += result.get("p4k_files_scanned", 0)
 
                     # Aggregate record counts
-                    all_results["total_records_env"] = all_results.get("total_records_env", 0) + total_records
+                    all_results["total_records_env"] = all_results.get("total_records_env", 0) + total_metadata
 
                     # Track database paths and register each database with Core
                     for cat, db_path in result.get("databases_created", {}).items():
@@ -812,11 +971,22 @@ class GameAgent(OAMBaseAgent):
                             except Exception:
                                 pass
                             timestamp_str = time.strftime('%Y-%m-%dT%H:%M', time.localtime())
+
+                            # Per-table record counts for each database category
+                            if cat == "raw_entries":
+                                record_counts = {"raw": total_metadata}
+                            elif cat == "parsed_content":
+                                record_counts = {"parsed_content": total_content}
+                            elif cat == "oam_records":
+                                record_counts = {"oam_records": total_dcb}
+                            else:
+                                record_counts = {"raw": total_metadata}
+
                             self._register_extracted_database(
                                 build_number=build_number,
                                 database_path=f"postgresql://oam_user:password@db:5432/sc_oam_qa",
                                 database_name=f"{release_version}-{env}-{build_number}_{timestamp_str}.db",
-                                record_counts={"raw": total_records},
+                                record_counts=record_counts,
                                 environment=env,
                                 phase_status=result.get("phase_status", []),
                                 job_id=job_id,
@@ -826,7 +996,7 @@ class GameAgent(OAMBaseAgent):
                         "Extraction successful for %s: %d files, %d records",
                         env,
                         result.get("p4k_files_scanned", 0),
-                        total_records,
+                        total_metadata,
                     )
                     # Log extraction completion
                     log_operation(
@@ -837,7 +1007,7 @@ class GameAgent(OAMBaseAgent):
                             "environment": env,
                             "build_number": self.game_metadata.get(env, {}).get("build_number"),
                             "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                            "total_records": total_records,
+                            "total_records": total_metadata,
                             "databases_created": len(result.get("databases_created", {})),
                         },
                     )
@@ -1096,6 +1266,14 @@ class GameAgent(OAMBaseAgent):
             # Store current job_id for phase sync callback
             self._current_extraction_job_id = job_id
 
+            # Extract phase configuration from job (default: metadata-only extraction)
+            job_phase_config = job.get("phase_config") or {
+                "phase_0_dcb": True,
+                "phase_1_metadata": True,
+                "phase_2_content": False,
+            }
+            job_completed_phases = job.get("completed_phases") or []
+
             result = run_extraction_pipeline(
                 input_folder=env_path,
                 output_db_path=output_db_path,
@@ -1104,18 +1282,23 @@ class GameAgent(OAMBaseAgent):
                 max_records=0,
                 state_dir=output_db_path.parent,
                 section_yield_sleep=0.05,
-                parse_content=False,           # Skip slow Phase 2 content parsing — metadata extraction is the priority
+                phase_config=job_phase_config,
+                completed_phases=job_completed_phases,
                 pause_at_transition=effective_pause_at_transition,
                 pause_check_callback=self._check_pause_requested,
                 progress_callback=report_progress,
                 db_session_factory=SessionLocal,  # Write directly to PostgreSQL
                 phase_complete_callback=self._sync_phase_to_postgres,
                 job_id=job_id,  # Job ID for extraction partitioning
+                content_filter=job.get("content_filter") or self.content_filter,
+                validate_correct=job.get("validate_correct"),
             )
 
             if result.get("status") == "success":
                 db_paths = []
-                total_records = result.get("total_metadata_records", 0)
+                total_metadata = result.get("total_metadata_records", 0)
+                total_content = result.get("total_content_records", 0)
+                total_dcb = result.get("total_dcb_records", 0)
                 for cat, db_path in result.get("databases_created", {}).items():
                     db_paths.append(db_path)
                     if build_number:
@@ -1127,11 +1310,22 @@ class GameAgent(OAMBaseAgent):
                         except Exception:
                             pass
                         timestamp_str = time.strftime('%Y-%m-%dT%H:%M', time.localtime())
+
+                        # Per-table record counts for each database category
+                        if cat == "raw_entries":
+                            record_counts = {"raw": total_metadata}
+                        elif cat == "parsed_content":
+                            record_counts = {"parsed_content": total_content}
+                        elif cat == "oam_records":
+                            record_counts = {"oam_records": total_dcb}
+                        else:
+                            record_counts = {"raw": total_metadata}
+
                         self._register_extracted_database(
                             build_number=build_number,
                             database_path=f"postgresql://oam_user:password@db:5432/sc_oam_qa",
                             database_name=f"{release_version}-{environment}-{build_number}_{timestamp_str}.db",
-                            record_counts={"raw": total_records},
+                            record_counts=record_counts,
                             environment=environment,
                             phase_status=result.get("phase_status", []),
                             job_id=job_id,
@@ -1163,7 +1357,7 @@ class GameAgent(OAMBaseAgent):
                         "build_number": build_number,
                         "job_id": job_id,
                         "p4k_files_scanned": result.get("p4k_files_scanned", 0),
-                        "total_records": total_records,
+                        "total_records": total_metadata,
                         "databases_created": len(db_paths),
                     },
                 )
@@ -1177,7 +1371,7 @@ class GameAgent(OAMBaseAgent):
                         "total_files": total_p4k,
                         "current_phase": "completed",
                         "databases_created": db_paths,
-                        "record_counts": {"raw": total_records},
+                        "record_counts": {"raw": total_metadata},
                     })
                 except Exception as exc:
                     self.logger.warning(
@@ -1605,9 +1799,9 @@ class GameAgent(OAMBaseAgent):
 
     def _sync_phase_to_postgres(self, phase: str, status: str, progress: float,
                                 records_count: int, details: Dict[str, Any]) -> None:
-        """Sync phase completion to Core PostgreSQL extraction_jobs table.
+        """Report phase completion to Core backend via HTTP API.
 
-        Reports phase completion to the backend so the UI can show real-time
+        Reports phase completion to Core so the UI can show real-time
         extraction progress regardless of the pause flag. Stored in
         extraction_jobs.current_phase and extraction_jobs.progress fields.
 
@@ -1618,44 +1812,34 @@ class GameAgent(OAMBaseAgent):
             records_count: Number of records processed in this phase
             details: Additional phase details dict
         """
-        pg_conn = self._get_pg_conn()
-        if pg_conn is None:
+        if not self._current_extraction_job_id:
+            self.logger.warning(
+                "Cannot sync phase %s: no current_extraction_job_id set",
+                phase,
+                extra={"agent_id": self.agent_id},
+            )
             return
 
-        pg_cur = pg_conn.cursor()
-
         try:
-            pg_cur.execute(
-                pg_sql.SQL(
-                    "UPDATE {}.extraction_jobs SET "
-                    "current_phase = %s, progress = %s, "
-                    "record_counts = COALESCE(record_counts, '{}'::jsonb) || %s::jsonb, "
-                    "updated_at = NOW() "
-                    "WHERE job_id = %s"
-                ).format(
-                    pg_sql.Identifier(self.db_schema) if self.db_schema else pg_sql.Identifier("public")
-                ),
-                (
-                    phase,
-                    round(progress, 1),
-                    json.dumps({"phase": phase, "status": status, "records_count": records_count, "details": details}),
-                    self._current_extraction_job_id,
-                ),
-            )
-            pg_conn.commit()
+            self._post_json(f"/agents/jobs/{self._current_extraction_job_id}/status", {
+                "status": status,
+                "progress": round(progress, 1),
+                "current_phase": phase,
+                "record_counts": {
+                    "phase": phase,
+                    "status": status,
+                    "records_count": records_count,
+                    "details": details,
+                },
+            })
             self.logger.info(
-                "Synced phase %s (%s) to PostgreSQL extraction_jobs",
+                "Reported phase %s (%s) to Core via HTTP API",
                 phase, status,
-                extra={"agent_id": self.agent_id, "db_schema": self.db_schema},
+                extra={"agent_id": self.agent_id},
             )
-
         except Exception as exc:
-            try:
-                pg_conn.rollback()
-            except Exception:
-                pass
             self.logger.warning(
-                "Phase PostgreSQL sync failed: %s", exc,
+                "Failed to report phase %s to Core: %s", phase, exc,
                 extra={"agent_id": self.agent_id},
             )
 

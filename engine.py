@@ -137,6 +137,10 @@ def apply_profile(profile):
             frontend_port = comp_settings.get("frontend_port", frontend_port)
             game_data = comp_settings.get("game_data", game_data)
 
+    # Normalize agent type aliases: "gameagent" → "gameagnt" (consistent with CLI mode)
+    if agent == "gameagent":
+        agent = "gameagnt"
+
     return environment, agent, base_port, frontend_port, game_data
 
 
@@ -162,35 +166,84 @@ def ensure_shared_network():
         return False
 
 
+def _provision_oauth_credentials(env_vars: dict) -> None:
+    """Auto-provision Google OAuth credentials from config/client_secret.json.
+
+    If GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not already available
+    (from shell env or .env file), check config/client_secret.json and
+    auto-generate .env from it so `./run.sh` works end-to-end without
+    manually running scripts/setup_oauth_env.py.
+
+    Never overwrites existing OAuth values already in .env.
+    """
+    import json
+
+    client_secret_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "config", "client_secret.json"
+    )
+    if not os.path.isfile(client_secret_path):
+        return
+
+    try:
+        with open(client_secret_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return
+
+    # Google OAuth client secret JSON can be "web" or "installed" type
+    client_data = data.get("web") or data.get("installed")
+    if not client_data:
+        return
+
+    client_id = client_data.get("client_id")
+    client_secret = client_data.get("client_secret")
+
+    if not client_id or not client_secret:
+        return
+
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+    # Read existing .env content if it exists
+    existing_lines = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r") as f:
+            existing_lines = f.readlines()
+
+    # Remove any existing OAuth lines so we don't duplicate them
+    existing_lines = [
+        l
+        for l in existing_lines
+        if not l.strip().startswith("GOOGLE_CLIENT_ID=")
+        and not l.strip().startswith("GOOGLE_CLIENT_SECRET=")
+    ]
+
+    # Add OAuth credentials
+    oauth_section = [
+        "",
+        "# Google OAuth credentials - auto-provisioned from config/client_secret.json",
+        f"GOOGLE_CLIENT_ID={client_id}",
+        f"GOOGLE_CLIENT_SECRET={client_secret}",
+    ]
+
+    with open(env_path, "w") as f:
+        f.writelines(existing_lines)
+        f.write("\n".join(oauth_section) + "\n")
+
+    print(f"🔑 Auto-provisioned OAuth credentials from {client_secret_path}")
+    print(f"   Written GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to {env_path}")
+
+    env_vars["GOOGLE_CLIENT_ID"] = client_id
+    env_vars["GOOGLE_CLIENT_SECRET"] = client_secret
+
+
 # ── Docker Compose Command Builder ─────────────────────────────────────────
 
-def build_compose_command(env, agent, base_port, frontend_port, game_data, profile_name="", profile=None):
+def build_compose_files(env, agent, profile_name="", profile=None):
     """
-    Build the docker compose up --build command based on agent type and env.
+    Build the list of docker compose file arguments based on agent type and env.
 
-    Environment compose files (dev/qa/prod.yml) are thin composition wrappers
-    — they define networks/volumes only, not services. Services come from
-    agent-specific compose files:
-
-    - agent.core.yml → backend service
-    - agent.web.yml → frontend service
-    - agent.game.yml → game agent service
-
-    Returns the command as a list of strings (for subprocess).
+    Returns a list of "--file=..." strings.
     """
-    # Determine compose project name
-    # Use the profile filename stem
-    # Strip "oam-" prefix if the stem starts with it
-    # e.g., qa-core -> sc-oam-app-qa-core, oam-qa-complete -> sc-oam-app-qa-complete
-    if profile_name and profile_name.startswith("oam-"):
-        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
-    elif profile_name:
-        profile_filename = profile_name
-    else:
-        profile_filename = f"{env}-{agent}"
-    project_name = f"sc-oam-app-{profile_filename}"
-
-    # Base docker compose files — always load base + environment (networks/volumes)
     compose_files = ["--file=docker-compose.yml"]
     env_yml = os.path.join(".", f"docker-compose.{env}.yml")
     if os.path.isfile(env_yml):
@@ -236,11 +289,85 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
             if os.path.isfile(game_yml):
                 compose_files.append(f"--file={game_yml}")
 
+    return compose_files
+
+
+def stop_existing_environment(env, agent, profile_name="", profile=None):
+    """
+    Stop and remove existing containers for the given environment/agent.
+
+    Ensures a clean slate before starting new containers, preventing
+    issues where old containers are in a bad state (e.g., restart loops)
+    and docker compose up --remove-orphans doesn't fully clean them up.
+    Works for both Core (backend + web frontend + db) and Game Agent stacks.
+    """
+    compose_files = build_compose_files(env, agent, profile_name, profile)
+
+    # Determine compose project name (same logic as build_compose_command)
+    if profile_name and profile_name.startswith("oam-"):
+        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
+    elif profile_name:
+        profile_filename = profile_name
+    else:
+        profile_filename = f"{env}-{agent}"
+    project_name = f"sc-oam-app-{profile_filename}"
+
+    # Stop existing containers
+    try:
+        down_cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "down"]
+        result = subprocess.run(down_cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            print(f"🛑 Stopped existing {agent} environment ({project_name})")
+        # If return code is non-zero, it might mean nothing was running — that's OK
+    except Exception as exc:
+        print(f"⚠️  Warning: Could not stop existing {agent} environment: {exc}", file=sys.stderr)
+
+
+def build_compose_command(env, agent, base_port, frontend_port, game_data, profile_name="", profile=None):
+    """
+    Build the docker compose up --build command based on agent type and env.
+
+    Environment compose files (dev/qa/prod.yml) are thin composition wrappers
+    — they define networks/volumes only, not services. Services come from
+    agent-specific compose files:
+
+    - agent.core.yml → backend service
+    - agent.web.yml → frontend service
+    - agent.game.yml → game agent service
+
+    Returns the command as a list of strings (for subprocess).
+    """
+    # Determine compose project name
+    # Use the profile filename stem
+    # Strip "oam-" prefix if the stem starts with it
+    # e.g., qa-core -> sc-oam-app-qa-core, oam-qa-complete -> sc-oam-app-qa-complete
+    if profile_name and profile_name.startswith("oam-"):
+        profile_filename = profile_name[4:]  # Remove "oam-" prefix (4 chars)
+    elif profile_name:
+        profile_filename = profile_name
+    else:
+        profile_filename = f"{env}-{agent}"
+    project_name = f"sc-oam-app-{profile_filename}"
+
+    # Build compose file list
+    compose_files = build_compose_files(env, agent, profile_name, profile)
+
     # Game data env var for gameagnt
     env_vars = {}
-    if game_data:
-        env_vars["GAME_DATA_HOST_PATH"] = game_data
+    if agent == "gameagnt":
         env_vars["GAME_ROOT_PATH"] = "/game/data"
+        if game_data:
+            env_vars["GAME_DATA_HOST_PATH"] = game_data
+        else:
+            # Fallback: read GAME_DATA_HOST_PATH from .env.gameagent
+            _game_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.gameagent")
+            if os.path.isfile(_game_env_path):
+                with open(_game_env_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("GAME_DATA_HOST_PATH="):
+                            env_vars["GAME_DATA_HOST_PATH"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                            break
 
     # Base port / frontend port
     if base_port:
@@ -263,14 +390,54 @@ def build_compose_command(env, agent, base_port, frontend_port, game_data, profi
     # OAuth credentials for Google authentication
     # These come from environment variables set by the host (e.g., via .env file)
     # and are passed through to Docker Compose. Never hardcode secrets here.
+    # If not available from shell env or .env, auto-provision from
+    # config/client_secret.json (Google Cloud Console download).
+    _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     for env_var in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"):
-        if env_var in os.environ:
-            env_vars[env_var] = os.environ[env_var]
+        value = os.environ.get(env_var)
+        if value is None and os.path.isfile(_env_path):
+            # Manually read .env as a fallback (engine.py doesn't use dotenv)
+            with open(_env_path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith(f"{env_var}="):
+                        value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        if value:
+            env_vars[env_var] = value
+
+    # Auto-provision from config/client_secret.json if credentials still missing
+    if not env_vars.get("GOOGLE_CLIENT_ID") or not env_vars.get("GOOGLE_CLIENT_SECRET"):
+        _provision_oauth_credentials(env_vars)
 
     # Build the up command
     cmd = ["docker", "compose"] + compose_files + ["--project-name", project_name, "up", "--build", "--remove-orphans", "--detach"]
 
     return cmd, env_vars
+
+
+# ── Duplicate Project Detection ───────────────────────────────────────────
+
+def check_existing_game_agent(environment: str) -> str | None:
+    """Check if a Game Agent compose project is already running.
+
+    Returns the name of the running container if found, otherwise None.
+    This prevents launching two Game Agent projects that would share
+    the same Docker Compose project name space but with different names
+    (e.g. sc-oam-app-qa-gameagent vs sc-oam-app-qa-gameagnt).
+    """
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, check=True,
+        )
+        running = result.stdout.strip().split("\n")
+        game_agents = [n for n in running if "game-agent" in n and environment in n]
+        if game_agents:
+            return game_agents[0]
+    except subprocess.CalledProcessError:
+        pass
+    return None
 
 
 # ── Main Entry Point ──────────────────────────────────────────────────────
@@ -368,6 +535,71 @@ def main(argv=None):
             machine_id_path.write_text(str(uuid.uuid4()) + "\n")
     except Exception:
         pass  # Non-fatal; agent will fall back to hostname if no machine-id
+
+    # ── Stop any existing environment for this agent/environment ─────────
+    stop_existing_environment(environment, agent, profile_name, profile)
+
+    # ── Protection: Prevent duplicate Game Agent projects ----------------
+    if agent == "gameagnt":
+        existing = check_existing_game_agent(environment)
+        if existing:
+            print(
+                f"❌ Error: Game Agent container already running: {existing}",
+                file=sys.stderr,
+            )
+            print(
+                f"   Stop it first or use the same compose project to manage it.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    # ── Protection: Validate Game Data path exists on host ----------------
+    if agent == "gameagnt" and game_data:
+        if not os.path.isdir(game_data):
+            print(
+                f"❌ Error: GAME_DATA_HOST_PATH does not exist: {game_data}",
+                file=sys.stderr,
+            )
+            print(
+                "   Game Agent requires a valid Star Citizen installation directory.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # Check for Data.p4k in common subdirectories
+        data_p4k_live = os.path.join(game_data, "LIVE", "Data.p4k")
+        data_p4k_old = os.path.join(game_data, "OLD", "Data.p4k")
+        if not os.path.isfile(data_p4k_live) and not os.path.isfile(data_p4k_old):
+            print(
+                f"⚠️  Warning: No Data.p4k found in {game_data}/LIVE or {game_data}/OLD.",
+                file=sys.stderr,
+            )
+            print(
+                "   Game Agent may not be able to register with Core.",
+                file=sys.stderr,
+            )
+
+    # ── Protection: Verify Core backend is reachable before starting Game Agent
+    if agent == "gameagnt":
+        import urllib.request
+        core_url = os.environ.get(
+            "OAM_CORE_BACKEND_URL", "http://backend:8000/api"
+        )
+        # Check from host perspective (localhost instead of backend Docker hostname)
+        host_url = core_url.replace("backend:8000", "localhost:8000").replace(
+            "backend:8001", "localhost:8001"
+        ).replace("backend:8002", "localhost:8002")
+        try:
+            urllib.request.urlopen(f"{host_url}/status", timeout=5)
+        except Exception:
+            print(
+                f"❌ Error: Core backend not reachable at {host_url}",
+                file=sys.stderr,
+            )
+            print(
+                f"   Start Core first: ./run.sh {environment} core",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     # ── Build and run docker compose ─────────────────────────────────────
     try:

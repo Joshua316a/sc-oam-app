@@ -1,23 +1,49 @@
 import React, { useState, useEffect } from 'react';
-import { CollapsibleGroupBox } from '../CollapsibleGroupBox/CollapsibleGroupBox';
-import {
-  AgentInfo,
-  GameBuildInfo,
-  ExtractionJobInfo,
-  listAgents,
-  listBuilds,
-  listExtractionJobs,
-  requestExtraction,
-  getAgentConfig,
-  updateAgentConfig,
-} from '../../api';
+import { listAgents, listBuilds, listExtractionJobs, requestExtraction, getAgentConfig, updateAgentConfig, resumeAgent, deleteExtractionJob } from '../../api';
 import { getThemeColors } from '../../theme';
+import { CollapsibleGroupBox } from '../CollapsibleGroupBox/CollapsibleGroupBox';
+
+interface ExtractionJobInfo {
+  job_id: string;
+  agent_id: string;
+  agent_type: string;
+  environment: string;
+  build_number?: number;
+  status: string;
+  requested_by: string;
+  requested_at: number;
+  started_at?: number;
+  completed_at?: number;
+  error_message?: string;
+  progress?: number;
+  current_phase?: string;
+  files_processed?: number;
+  total_files?: number;
+  databases_created?: string[];
+  record_counts?: Record<string, number>;
+  pause_at_transition?: boolean;
+  db_lock?: boolean;
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  content_filter?: {
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+    }>;
+  };
+  validate_correct?: Record<string, boolean>;
+}
 
 interface RefDbCreateControlProps {
   isDarkTheme?: boolean;
 }
 
-export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlProps): JSX.Element {
+export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlProps) {
   const themeColors = getThemeColors(isDarkTheme ? 'dark' : 'light');
   const accentOrange = themeColors.accent;
   const textPrimary = themeColors.textPrimary;
@@ -28,45 +54,92 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const panelBg = themeColors.bg;
   const panelBorder = themeColors.panelBorder;
 
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [builds, setBuilds] = useState<GameBuildInfo[]>([]);
-  const [jobs, setJobs] = useState<ExtractionJobInfo[]>([]);
+  const [agents, setAgents] = useState<any[]>([]);
+  const [builds, setBuilds] = useState<any[]>([]);
+  const [jobs, setJobs] = useState<any[]>([]);
+  const extractingJobsByAgent = jobs.reduce((acc: any[], job: any) => {
+    const agentGroup = acc.find((a: any) => a.agent_id === job.agent_id);
+    if (agentGroup) {
+      agentGroup.jobs.push(job);
+    } else {
+      acc.push({ agent_id: job.agent_id, agent_name: job.agent_id, jobs: [job] });
+    }
+    return acc;
+  }, [] as any[]);
+
   const [selectedAgent, setSelectedAgent] = useState<string>('');
   const [selectedEnvironment, setSelectedEnvironment] = useState<string>('');
   const [selectedBuild, setSelectedBuild] = useState<number | null>(null);
   const [selectedBuildRelease, setSelectedBuildRelease] = useState<string>('');
   const [pauseEnabled, setPauseEnabled] = useState(false);
-  const [agentConfig, setAgentConfig] = useState<{ pause_at_transition: boolean; pause_requested: boolean; auto_extract: Record<string, any>; game_root_path?: string } | null>(null);
+  const [agentConfig, setAgentConfig] = useState<any>(null);
   const [configLoading, setConfigLoading] = useState(false);
   const [isRequesting, setIsRequesting] = useState(false);
   const [requestMessage, setRequestMessage] = useState<string>('');
   const [requestError, setRequestError] = useState<string>('');
+  const [cancellingJobs, setCancellingJobs] = useState<Set<string>>(new Set());
+  const [pausingJobs, setPausingJobs] = useState<Set<string>>(new Set());
+  const [phaseConfig, setPhaseConfig] = useState<{
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  }>({ phase_0_dcb: true, phase_1_metadata: true, phase_2_content: false });
+  const [resumeFromCompleted, setResumeFromCompleted] = useState(false);
+  const [contentFilter, setContentFilter] = useState<any>({});
+  const [databaseExists, setDatabaseExists] = useState(false);
+  const [validateCorrect, setValidateCorrect] = useState<any>({});
+  const [gameAgents, setGameAgents] = useState<any[]>([]);
 
-  useEffect(() => {
-    loadAllData();
-  }, []);
 
-  const loadAllData = async () => {
-    try {
-      const [agentRes, buildRes, jobRes] = await Promise.all([
-        listAgents(),
-        listBuilds(),
-        listExtractionJobs(),
-      ]);
-      setAgents(agentRes.agents);
-      setBuilds(buildRes.builds);
-      setJobs(jobRes.jobs || []);
-    } catch (err) {
-      console.error('Failed to load data:', err);
-    }
+  const contentConfig = {
+    phase_0_dcb: true,
+    phase_1_metadata: true,
+    phase_2_content: false,
   };
 
-  const gameAgents = agents.filter((a) => a.agent_type === 'gameagnt');
-
-  const agentById = (id: string) => agents.find((a) => a.agent_id === id);
+  const subPhaseTemplates = [
+    {
+      id: 'inventory_items',
+      label: 'Inventory Items',
+      description: 'Item definitions, components, ammo, consumables',
+      path_patterns: ['*/Items/*', '*/Inventory/*'],
+      record_types: ['ItemTypeDefinition', 'AmmoDefinition', 'ComponentDefinition'],
+    },
+    {
+      id: 'vehicles_parameters',
+      label: 'Vehicles - Parameters',
+      description: 'Vehicle specs, stats, handling data (no model files)',
+      path_patterns: ['*/Vehicles/*', '*/Spaceships/*/data.xml'],
+      record_types: ['VehicleDefinition', 'ShipDefinition'],
+    },
+    {
+      id: 'vehicles_models',
+      label: 'Vehicles - Models',
+      description: 'Vehicle geometry, textures, materials (.cgf, .dds, .skinm)',
+      path_patterns: ['*/Vehicles/*/*.cgf', '*/Vehicles/*/*.dds', '*/Vehicles/*/*.skinm', '*/Spaceships/*/*.cgf', '*/Spaceships/*/*.dds'],
+    },
+    {
+      id: 'audio',
+      label: 'Audio',
+      description: 'Sound effects, music, voice (.wem, .wav)',
+      path_patterns: ['*/Sounds/*', '*/Audio/*', '*.wem', '*.wav'],
+    },
+    {
+      id: 'characters',
+      label: 'Characters',
+      description: 'Character definitions, clothing, armor',
+      path_patterns: ['*/Characters/*', '*/Items/Armor/*', '*/Items/Clothing/*'],
+    },
+    {
+      id: 'weapons',
+      label: 'Weapons',
+      description: 'Weapon definitions, attachments, ammo',
+      path_patterns: ['*/Items/Weapons/*', '*/Weapons/*'],
+    },
+  ];
 
   const environmentsForAgent = (agentId: string): string[] => {
-    const agent = agentById(agentId);
+    const agent = agents.find((a) => a.agent_id === agentId);
     if (!agent) return [];
     return (
       agent.capabilities
@@ -75,55 +148,8 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     ) || [];
   };
 
-  const buildsForEnvironment = (environment: string): GameBuildInfo[] => {
+  const buildsForEnvironment = (environment: string) => {
     return builds.filter((b) => b.environment === environment);
-  };
-
-  const handleTogglePause = async () => {
-    if (!selectedAgent || !agentConfig) return;
-    const newVal = !agentConfig.pause_at_transition;
-    try {
-      setConfigLoading(true);
-      await updateAgentConfig(selectedAgent, { pause_at_transition: newVal, pause_requested: false });
-      setAgentConfig((prev) => prev ? {
-        ...prev,
-        pause_at_transition: newVal,
-        pause_requested: false,
-      } : { pause_at_transition: newVal, pause_requested: false, auto_extract: {}, game_root_path: undefined });
-      setRequestMessage(`Pause at phase transition ${newVal ? 'enabled' : 'disabled'}.`);
-    } catch (err: any) {
-      setRequestError(err.message || 'Failed to update pause setting');
-    } finally {
-      setConfigLoading(false);
-    }
-  };
-
-  const handleExtractNow = async (env: string, buildNumber: number | null) => {
-    if (!selectedAgent || !env) return;
-    setIsRequesting(true);
-    setRequestMessage('');
-    setRequestError('');
-    const payload = {
-      environment: env,
-      build_number: buildNumber || undefined,
-      force: false,
-    };
-    try {
-      const result = await requestExtraction(selectedAgent, payload);
-      setRequestMessage(result.message || 'Extraction requested');
-      setSelectedBuild(null);
-      // Refresh jobs
-      try {
-        const jobRes = await listExtractionJobs();
-        setJobs(jobRes.jobs || []);
-      } catch (err) {
-        console.error('Failed to refresh jobs:', err);
-      }
-    } catch (err: any) {
-      setRequestError(err.message || 'Failed to request extraction');
-    } finally {
-      setIsRequesting(false);
-    }
   };
 
   const handleAgentChange = (agentId: string) => {
@@ -140,7 +166,6 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       }).catch((err) => {
         console.error('Failed to fetch agent config:', err);
         setAgentConfig(null);
-        setConfigLoading(false);
       });
     } else {
       setAgentConfig(null);
@@ -157,9 +182,144 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     }
   };
 
+  const formatJobTime = (ts: number | undefined): string => {
+    if (!ts) return '—';
+    return new Date(ts * 1000).toLocaleTimeString();
+  };
+
+  const recentCompletedJobs = jobs.filter(
+    (job) =>
+      (job.status === 'completed' || job.status === 'failed') &&
+      job.completed_at &&
+      Date.now() / 1000 - job.completed_at <= 900, // 15 minutes
+  );
+
+  const handleExtractNow = async (env: string, buildNumber: number | null) => {
+    if (!selectedAgent || !env) return;
+    setIsRequesting(true);
+    setRequestMessage('');
+    setRequestError('');
+
+    const effectivePhaseConfig = { ...phaseConfig };
+    if (effectivePhaseConfig.phase_1_metadata) effectivePhaseConfig.phase_0_dcb = true;
+    if (effectivePhaseConfig.phase_2_content) {
+      effectivePhaseConfig.phase_0_dcb = true;
+      effectivePhaseConfig.phase_1_metadata = true;
+    }
+
+    const payload = {
+      environment: env,
+      build_number: buildNumber || undefined,
+      force: false,
+      phase_config: effectivePhaseConfig,
+      resume_from_completed: resumeFromCompleted,
+      content_filter: effectivePhaseConfig.phase_2_content ? contentFilter : undefined,
+    };
+
+    try {
+      const result = await requestExtraction(selectedAgent, payload);
+      setRequestMessage(result.message || 'Extraction requested');
+      setSelectedBuild(null);
+      setDatabaseExists(result.database_exists || false);
+      setValidateCorrect(result.validate_correct || {});
+      try {
+        const jobRes = await listExtractionJobs();
+        setJobs(jobRes.jobs || []);
+      } catch (err) {
+        console.error('Failed to refresh jobs:', err);
+      }
+    } catch (err: any) {
+      setRequestError(err.message || 'Failed to request extraction');
+    } finally {
+      setIsRequesting(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!selectedAgent || !agentConfig) return;
+    try {
+      const newVal = !agentConfig.pause_at_transition;
+      await updateAgentConfig(selectedAgent, { pause_at_transition: newVal });
+      setAgentConfig((prev: any) => ({ ...prev, pause_at_transition: newVal }));
+      setRequestMessage(
+        `Pause at phase transition ${newVal ? 'enabled' : 'disabled'}`
+      );
+    } catch (err: any) {
+      setRequestError(err.message || 'Failed to update pause setting');
+    }
+  };
+
+  const handleCancelJob = async (jobId: string, agentId: string) => {
+    setCancellingJobs((prev) => new Set([...prev, jobId]));
+    try {
+      await deleteExtractionJob(jobId);
+      setRequestMessage(`Job ${jobId.replace('extract-', '')} cancelled`);
+      try {
+        const jobRes = await listExtractionJobs();
+        setJobs(jobRes.jobs || []);
+      } catch (err) {
+        console.error('Failed to refresh jobs after cancel:', err);
+      }
+    } catch (err: any) {
+      setRequestError(err.message || 'Failed to cancel job');
+    } finally {
+      setCancellingJobs((prev) => {
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
+    }
+  };
+
+  const handlePauseJob = async (agentId: string) => {
+    if (!agentConfig) return;
+    setPausingJobs((prev) => new Set([...prev, agentId]));
+    try {
+      await updateAgentConfig(agentId, { pause_requested: true });
+      setRequestMessage('Pause requested — agent will pause at next phase transition');
+      try {
+        const jobRes = await listExtractionJobs();
+        setJobs(jobRes.jobs || []);
+      } catch (err) {
+        console.error('Failed to refresh jobs after pause:', err);
+      }
+    } catch (err: any) {
+      setRequestError(err.message || 'Failed to pause');
+    } finally {
+      setPausingJobs((prev) => {
+        const next = new Set(prev);
+        next.delete(agentId);
+        return next;
+      });
+    }
+  };
+
+  const handleResumeJob = async (agentId: string) => {
+    setPausingJobs((prev) => new Set([...prev, agentId]));
+    try {
+      await resumeAgent(agentId);
+      setRequestMessage('Extraction resumed');
+      try {
+        const jobRes = await listExtractionJobs();
+        setJobs(jobRes.jobs || []);
+      } catch (err) {
+        console.error('Failed to refresh jobs after resume:', err);
+      }
+    } catch (err: any) {
+      setRequestError(err.message || 'Failed to resume');
+    } finally {
+      setPausingJobs((prev) => {
+        const next = new Set(prev);
+        next.delete(agentId);
+        return next;
+      });
+    }
+  };
+
   return (
     <CollapsibleGroupBox title="Create Database" icon="🗄️" width="95%">
-      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: '0.5rem' }}>
+      {/* Top row: Game Agent, Environment, Build selectors */}
+      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: '0.75rem' }}>
         <div style={{ flex: 1, minWidth: '180px' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
             Game Agent
@@ -180,7 +340,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
             <option value="">Select Agent</option>
             {gameAgents.map((agent) => (
               <option key={agent.agent_id} value={agent.agent_id}>
-                {agent.short_name ?? agent.agent_id} • {agent.host} ({agent.deploy_env} v${agent.version})${agent.machine_id ? ` | machine: ${agent.machine_id.substring(0, 8)}...` : ''}
+                {agent.short_name ?? agent.agent_id} • {agent.host} ({agent.deploy_env} v${agent.version}){agent.machine_id ? ` | machine: ${agent.machine_id.substring(0, 8)}...` : ''}
               </option>
             ))}
           </select>
@@ -232,6 +392,121 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
             {selectedBuild ? `${selectedBuild} ${selectedBuildRelease ? `(${selectedBuildRelease})` : ''}` : '—'}
           </div>
         </div>
+      </div>
+
+      {/* Phase Configuration */}
+      <div style={{ marginTop: '0.5rem' }}>
+        <div style={{ padding: '0.4rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.375rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+          <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
+            Phases to Extract
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={phaseConfig.phase_0_dcb ?? true}
+              onChange={(e) => {
+                const val = e.target.checked;
+                setPhaseConfig({ ...phaseConfig, phase_0_dcb: val });
+                if (!val) {
+                  setPhaseConfig({ ...phaseConfig, phase_1_metadata: false, phase_2_content: false });
+                }
+              }}
+              style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+            />
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 0: DCB Parsing</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phases 1 & 2)</span>
+            {databaseExists && (
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_0_dcb ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_0_dcb ? ' (validated)' : ' (needs validate)'}</span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={(phaseConfig.phase_1_metadata ?? true) && phaseConfig.phase_0_dcb !== false}
+              disabled={!phaseConfig.phase_0_dcb}
+              onChange={(e) => {
+                const val = e.target.checked;
+                setPhaseConfig({ ...phaseConfig, phase_1_metadata: val });
+                if (!val) {
+                  setPhaseConfig({ ...phaseConfig, phase_2_content: false });
+                }
+              }}
+              style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+            />
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 1: File Metadata</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phase 2)</span>
+            {databaseExists && (
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_1_metadata ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_1_metadata ? ' (validated)' : ' (needs validate)'}</span>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={(phaseConfig.phase_2_content ?? false) && phaseConfig.phase_1_metadata !== false && phaseConfig.phase_0_dcb !== false}
+              disabled={!phaseConfig.phase_0_dcb || !phaseConfig.phase_1_metadata}
+              onChange={(e) => setPhaseConfig({ ...phaseConfig, phase_2_content: e.target.checked })}
+              style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+            />
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 2: Content Parsing</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(XML/socpak content, slower)</span>
+            {databaseExists && (
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_2_content ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_2_content ? ' (validated)' : ' (needs validate)'}</span>
+            )}
+          </div>
+        </div>
+        {/* Sub-Phase Selection (only when Phase 2 is enabled) */}
+        {phaseConfig.phase_2_content && (
+          <div style={{ flex: 1, minWidth: '240px' }}>
+            <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
+              Phase 2 Sub-Phases
+            </div>
+            <div style={{ padding: '0.4rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.375rem', display: 'flex', flexDirection: 'column', gap: '0.2rem', maxHeight: '200px', overflowY: 'auto' }}>
+              {subPhaseTemplates.map((tmpl) => {
+                const isEnabled = contentFilter.sub_phases?.some((sp: any) => sp.name === tmpl.label && sp.enabled) ?? false;
+                return (
+                  <div key={tmpl.id} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={isEnabled}
+                      onChange={() => {
+                        const existing = contentFilter.sub_phases?.find((sp: any) => sp.name === tmpl.label);
+                        if (existing) {
+                          existing.enabled = !isEnabled;
+                          setContentFilter({ ...contentFilter, sub_phases: [...contentFilter.sub_phases!] });
+                        } else {
+                          setContentFilter({
+                            ...contentFilter,
+                            sub_phases: [
+                              ...(contentFilter.sub_phases || []),
+                              {
+                                name: tmpl.label,
+                                enabled: true,
+                                path_patterns: tmpl.path_patterns,
+                                record_types: tmpl.record_types,
+                              },
+                            ],
+                          });
+                        }
+                      }}
+                      style={{ width: '14px', height: '14px', accentColor: accentOrange }}
+                    />
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>{tmpl.label}</span>
+                      <span style={{ fontSize: '0.6rem', color: textMuted }}>{tmpl.description}</span>
+                    </div>
+                  </div>
+                );
+              })}
+              <div style={{ fontSize: '0.6rem', color: textMuted, marginTop: '0.2rem' }}>
+                Select sub-phases to cherry-pick content. Models (.cgf) and Audio (.wem/.wav) are kept separate from parameters/data.
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Action Row: Pause + Extract */}
+      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-end', marginTop: '0.5rem' }}>
         <div style={{ minWidth: '110px', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted }}>Pause</div>
           <input
@@ -321,77 +596,224 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
         </div>
       )}
 
-      {/* Jobs Table - Extraction Logs */}
+      {/* Extracting Jobs - grouped by Game Agent (source) */}
       <div style={{ marginTop: '1rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, fontWeight: '600' }}>
-            Extraction Job Logs
+            Extractions In Progress (grouped by Game Agent)
           </div>
         </div>
-        {jobs.length === 0 && (
+        {extractingJobsByAgent.length === 0 && (
           <div style={{ color: textMuted, fontStyle: 'italic', padding: '1rem' }}>
-            No extraction jobs yet.
+            No extractions in progress.
           </div>
         )}
-        {jobs.length > 0 && (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.75rem' }}>
-              <thead>
-                <tr style={{ textAlign: 'left', borderBottom: '1px solid #2a2a3a' }}>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Environment</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Build</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Status</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Time</th>
-                  <th style={{ padding: '0.5rem', color: textMuted, fontWeight: '500' }}>Records</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.map((job) => {
-                  const totalRecords = Object.values(job.record_counts || {}).reduce((a: number, b: number) => a + b, 0);
-                  return (
-                    <tr
-                      key={job.job_id}
-                      style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
+        {extractingJobsByAgent.length > 0 && (
+          <div>
+            {extractingJobsByAgent.map((agentGroup) => (
+              <div
+                key={agentGroup.agent_id}
+                style={{
+                  background: panelBg,
+                  border: '1px solid #2a2a3a',
+                  borderRadius: '0.5rem',
+                  marginBottom: '0.5rem',
+                  overflow: 'hidden',
+                  fontSize: '0.7rem',
+                }}
+              >
+                <div
+                  style={{
+                    padding: '0.5rem 0.75rem',
+                    background: panelBorder,
+                    color: textPrimary,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span style={{ fontSize: '0.7rem', fontWeight: '600' }}>{agentGroup.agent_name}</span>
+                    <span
+                      style={{
+                        fontSize: '0.6rem',
+                        padding: '0.1rem 0.4rem',
+                        borderRadius: '0.2rem',
+                        background: pendingColor + '22',
+                        color: pendingColor,
+                        fontWeight: '600',
+                      }}
                     >
-                      <td style={{ padding: '0.5rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.7rem' }}>
-                        {job.job_id.replace('extract-', '')}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textPrimary }}>{job.environment}</td>
-                      <td style={{ padding: '0.5rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
-                      <td style={{ padding: '0.5rem' }}>
-                        <span
-                          style={{
-                            display: 'inline-block',
-                            padding: '0.1rem 0.4rem',
-                            borderRadius: '0.2rem',
-                            fontSize: '0.65rem',
-                            background: jobStatusColor(job.status) + '22',
-                            color: jobStatusColor(job.status),
-                            border: '1px solid ' + jobStatusColor(job.status) + '55',
-                          }}
-                        >
-                          {job.status}
-                        </span>
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textMuted, fontSize: '0.7rem' }}>
-                        {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textMuted, fontSize: '0.7rem' }}>
-                        {new Date((job.requested_at || 0) * 1000).toLocaleTimeString()}
-                      </td>
-                      <td style={{ padding: '0.5rem', color: textPrimary, fontSize: '0.7rem' }}>
-                        {totalRecords}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      {agentGroup.jobs.length} job(s)
+                    </span>
+                  </div>
+                </div>
+                <div style={{ padding: '0.5rem 0.75rem', background: panelBg }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.7rem' }}>
+                    <thead>
+                      <tr style={{ textAlign: 'left', borderBottom: '1px solid #1a1a2a' }}>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Environment</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Build</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Status</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Time</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Records</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '120px' }}>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {agentGroup.jobs.map((job: any) => {
+                        const totalRecords = (Object.values(job.record_counts || {}) as number[]).reduce((a: number, b: number) => a + b, 0);
+                        return (
+                          <tr
+                            key={job.job_id}
+                            style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
+                          >
+                            <td style={{ padding: '0.4rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.65rem' }}>
+                              {job.job_id.replace('extract-', '')}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
+                            <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
+                            <td style={{ padding: '0.4rem' }}>
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '0.1rem 0.4rem',
+                                  borderRadius: '0.2rem',
+                                  fontSize: '0.6rem',
+                                  background: jobStatusColor(job.status) + '22',
+                                  color: jobStatusColor(job.status),
+                                  border: '1px solid ' + jobStatusColor(job.status) + '55',
+                                }}
+                              >
+                                {job.status}
+                              </span>
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                              {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                              {formatJobTime(job.requested_at)}
+                            </td>
+                            <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
+                              {totalRecords}
+                            </td>
+                            <td style={{ padding: '0.4rem', display: 'flex', gap: '0.2rem', justifyContent: 'center' }}>
+                              {(job.status === 'pending' || job.status === 'running') && (
+                                <button
+                                  onClick={() => handleCancelJob(job.job_id, job.agent_id)}
+                                  disabled={cancellingJobs.has(job.job_id)}
+                                  style={{
+                                    padding: '0.15rem 0.4rem',
+                                    fontSize: '0.6rem',
+                                    background: cancellingJobs.has(job.job_id) ? '#555' : '#d32f2f',
+                                    color: '#fff',
+                                    border: 'none',
+                                    borderRadius: '0.25rem',
+                                    cursor: cancellingJobs.has(job.job_id) ? 'not-allowed' : 'pointer',
+                                  }}
+                                    title="Cancel job"
+                                >
+                                  {cancellingJobs.has(job.job_id) ? 'Cancelling…' : 'Cancel'}
+                                </button>
+                              )}
+                              {job.status === 'running' && (
+                                <button
+                                  onClick={() => handlePauseJob(job.agent_id)}
+                                  disabled={pausingJobs.has(job.agent_id)}
+                                  style={{
+                                    padding: '0.15rem 0.4rem',
+                                    fontSize: '0.6rem',
+                                    background: pausingJobs.has(job.agent_id) ? '#555' : '#f57c00',
+                                    color: '#fff',
+                                    border: 'none',
+                                    borderRadius: '0.25rem',
+                                    cursor: pausingJobs.has(job.agent_id) ? 'not-allowed' : 'pointer',
+                                  }}
+                                    title="Pause extraction"
+                                >
+                                  {pausingJobs.has(job.agent_id) ? 'Pausing…' : 'Pause'}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>
+
+      {/* Recently Completed / Failed Jobs (last 15 minutes) */}
+      {recentCompletedJobs.length > 0 && (
+        <div style={{ marginTop: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+            <div style={{ fontSize: '0.7rem', color: textMuted, fontWeight: '600' }}>
+              Recently Completed / Failed (last 15 min)
+            </div>
+          </div>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.7rem' }}>
+            <thead>
+              <tr style={{ textAlign: 'left', borderBottom: '1px solid #1a1a2a' }}>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Environment</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Build</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Status</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Time</th>
+                <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Records</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recentCompletedJobs.map((job: any) => {
+                const totalRecords = (Object.values(job.record_counts || {}) as number[]).reduce((a: number, b: number) => a + b, 0);
+                return (
+                  <tr
+                    key={job.job_id}
+                    style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'failed' ? '#3a1a1a22' : 'transparent' }}
+                  >
+                    <td style={{ padding: '0.4rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.65rem' }}>
+                      {job.job_id.replace('extract-', '')}
+                    </td>
+                    <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
+                    <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
+                    <td style={{ padding: '0.4rem' }}>
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          padding: '0.1rem 0.4rem',
+                          borderRadius: '0.2rem',
+                          fontSize: '0.6rem',
+                          background: jobStatusColor(job.status) + '22',
+                          color: jobStatusColor(job.status),
+                          border: '1px solid ' + jobStatusColor(job.status) + '55',
+                        }}
+                      >
+                        {job.status}
+                      </span>
+                    </td>
+                    <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                      {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                    </td>
+                    <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                      {formatJobTime(job.completed_at)}
+                    </td>
+                    <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
+                      {totalRecords}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </CollapsibleGroupBox>
   );
 }

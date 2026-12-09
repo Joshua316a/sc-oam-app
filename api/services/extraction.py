@@ -33,6 +33,9 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import psycopg2
+from sqlalchemy.exc import IntegrityError
+
 # ─── PostgreSQL Models ─────────────────────────────────────────────────────
 from api.models.raw_entry import RawEntry, ParsedContent
 from api.models.oam_record import OamRecord
@@ -78,10 +81,13 @@ def _save_state(state_path: Path, state: Dict) -> None:
 def parse_p4k_archive_streaming(
     filepath: Path,
     db_session_factory: Optional[callable] = None,
-    commit_every: int = 10000,
+    commit_every: int = 1000,
     record_progress_callback: Optional[callable] = None,
     postgres_sync_callback: Optional[callable] = None,
+    post_commit_callback: Optional[callable] = None,
     job_id: str | None = None,
+    skip_count: int = 0,
+    phase_id: str | None = None,
 ) -> int:
     """Phase 1: Stream ALL file entries from a .p4k archive directly to PostgreSQL.
 
@@ -94,16 +100,39 @@ def parse_p4k_archive_streaming(
     `commit_every` records so callers can report intra-file progress.
     Calls `postgres_sync_callback(current_count, total_entries)` every
     `commit_every` records so callers can report sync progress.
+    Calls `post_commit_callback(count, total_entries)` after every commit
+    so callers can checkpoint state to disk (intra-file crash recovery).
 
     Each record is tagged with `job_id` for partitioning (separation between
     extraction jobs). `database_tag` is stored separately for human-readable
     display/management.
 
-    Returns the number of records inserted.
+    If `skip_count` > 0, the first `skip_count` non-directory entries are
+    skipped — used for intra-file resume after a crash.
+
+    Returns the number of records inserted (excluding skipped entries).
     """
     count = 0
     total_entries = 0
+    skipped = 0
     db = None
+
+    def _commit_and_expunge() -> None:
+        """Commit the current batch and clear the SQLAlchemy identity map.
+
+        expunge_all() is critical for OOM prevention: without it, SQLAlchemy
+        retains every inserted RawEntry in its session identity map even after
+        commit, causing unbounded memory growth across 1M+ row archives.
+        """
+        if db:
+            db.commit()
+            db.expunge_all()
+        if record_progress_callback:
+            record_progress_callback(count, total_entries)
+        if postgres_sync_callback:
+            postgres_sync_callback(count, total_entries)
+        if post_commit_callback:
+            post_commit_callback(count, total_entries)
 
     try:
         if db_session_factory:
@@ -116,6 +145,11 @@ def parse_p4k_archive_streaming(
                     if member.is_dir():
                         continue
 
+                    # Skip already-processed entries on intra-file resume
+                    if skipped < skip_count:
+                        skipped += 1
+                        continue
+
                     if db:
                         db_entry = RawEntry(
                             job_id=job_id,
@@ -123,17 +157,41 @@ def parse_p4k_archive_streaming(
                             compressed_size=member.compress_size,
                             file_size=member.file_size,
                             source_file=filepath.name,
+                            phase_id=phase_id,
                         )
                         db.add(db_entry)
                     count += 1
 
                     if count % commit_every == 0:
-                        if db:
-                            db.commit()
-                        if record_progress_callback:
-                            record_progress_callback(count, total_entries)
-                        if postgres_sync_callback:
-                            postgres_sync_callback(count, total_entries)
+                        try:
+                            _commit_and_expunge()
+                        except (MemoryError, psycopg2.OperationalError) as exc:
+                            print(
+                                f"⚠️  Memory/connection error at entry {count} in {filepath.name}: {exc}",
+                                flush=True,
+                            )
+                            if db:
+                                try:
+                                    db.rollback()
+                                except Exception:
+                                    pass
+                            # Re-raise so the caller can checkpoint partial progress
+                            raise
+                        except IntegrityError as exc:
+                            # Duplicate entries on resume — rollback this batch
+                            # and continue. At most commit_every entries lost.
+                            print(
+                                f"⚠️  Duplicate key at entry {count} in {filepath.name}: {exc}",
+                                flush=True,
+                            )
+                            if db:
+                                try:
+                                    db.rollback()
+                                    db.expunge_all()
+                                except Exception:
+                                    pass
+                            # Continue — non-duplicate entries in this batch
+                            # are lost, but the job survives
         else:
             # Fallback: stdlib zipfile (does not support BZIP2 method 100)
             import zipfile as _zipfile
@@ -142,6 +200,11 @@ def parse_p4k_archive_streaming(
                 all_members = [m for m in zf.infolist() if not m.is_dir()]
                 total_entries = len(all_members)
                 for member in all_members:
+                    # Skip already-processed entries on intra-file resume
+                    if skipped < skip_count:
+                        skipped += 1
+                        continue
+
                     if db:
                         db_entry = RawEntry(
                             job_id=job_id,
@@ -149,21 +212,36 @@ def parse_p4k_archive_streaming(
                             compressed_size=member.compress_size,
                             file_size=member.file_size,
                             source_file=filepath.name,
+                            phase_id=phase_id,
                         )
                         db.add(db_entry)
                     count += 1
 
                     if count % commit_every == 0:
-                        if db:
-                            db.commit()
-                        if record_progress_callback:
-                            record_progress_callback(count, total_entries)
-                        if postgres_sync_callback:
-                            postgres_sync_callback(count, total_entries)
+                        try:
+                            _commit_and_expunge()
+                        except (MemoryError, psycopg2.OperationalError) as exc:
+                            print(
+                                f"⚠️  Memory/connection error at entry {count} in {filepath.name}: {exc}",
+                                flush=True,
+                            )
+                            if db:
+                                try:
+                                    db.rollback()
+                                except Exception:
+                                    pass
+                            raise
 
     finally:
         if db:
-            db.commit()
+            try:
+                db.commit()
+                db.expunge_all()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
             db.close()
 
     return count
@@ -185,7 +263,12 @@ def _read_file_from_p4k(filepath: Path, member) -> Optional[bytes]:
 
 
 def parse_xml_content(filepath: Path, member) -> Optional[dict]:
-    """Parse an XML file from the p4k archive and extract structured data."""
+    """Parse an XML file from the p4k archive and extract structured data.
+
+    Uses ElementTree.iterparse() with elem.clear() for streaming, low-memory
+    parsing instead of ET.fromstring() which loads the entire DOM into RAM.
+    This is critical for large XML item definition files.
+    """
     import xml.etree.ElementTree as ET
 
     content = _read_file_from_p4k(filepath, member)
@@ -193,42 +276,65 @@ def parse_xml_content(filepath: Path, member) -> Optional[dict]:
         return None
 
     try:
-        root = ET.fromstring(content)
+        root_tag = None
+        root_attrs: Dict[str, str] = {}
+        element_count = 0
+        extracted: Dict[str, str] = {}
+
+        for event, elem in ET.iterparse(
+            io.BytesIO(content), events=("start", "end")
+        ):
+            if event == "start":
+                if root_tag is None:
+                    root_tag = elem.tag
+                    root_attrs = dict(elem.attrib)
+                    # Extract root-level attributes of interest
+                    for key, value in elem.attrib.items():
+                        kl = key.lower()
+                        if any(
+                            kw in kl
+                            for kw in [
+                                "name", "id", "type", "class", "manufacturer",
+                                "size", "cost", "mass", "tier", "category",
+                                "displayname", "description",
+                            ]
+                        ):
+                            extracted[key] = value
+                element_count += 1
+            elif event == "end":
+                # Collect attributes from non-root elements before clearing
+                if elem.tag != root_tag:
+                    for key, value in elem.attrib.items():
+                        kl = key.lower()
+                        if kl in (
+                            "name", "displayname", "manufacturer", "size", "mass",
+                            "cost", "itemtype", "componentclass", "tier", "category",
+                        ):
+                            extracted.setdefault(key, []).append(value)
+                            if len(extracted[key]) > 50:
+                                extracted[key] = extracted[key][:50]
+                # Free memory: clear element and remove from tree
+                elem.clear()
+                while elem.getprevious() is not None:
+                    try:
+                        del elem.getparent()[0]
+                    except Exception:
+                        break
+
+        return {
+            "file_path": getattr(member, "filename", str(filepath)),
+            "root_tag": root_tag or "",
+            "root_attributes": root_attrs,
+            "element_count": element_count,
+            "content_length": len(content),
+            "extracted_fields": extracted,
+        }
     except ET.ParseError:
         return {
-            "file_path": getattr(member, 'filename', str(filepath)),
+            "file_path": getattr(member, "filename", str(filepath)),
             "content_length": len(content),
             "parse_error": "not_valid_xml",
         }
-
-    root_attrs = dict(root.attrib)
-    element_count = len(list(root.iter()))
-
-    extracted: Dict[str, str] = {}
-    for key, value in root_attrs.items():
-        kl = key.lower()
-        if any(kw in kl for kw in ["name", "id", "type", "class", "manufacturer",
-                                    "size", "cost", "mass", "tier", "category",
-                                    "displayname", "description"]):
-            extracted[key] = value
-
-    for elem in root.iter():
-        for key, value in elem.attrib.items():
-            kl = key.lower()
-            if kl in ("name", "displayname", "manufacturer", "size", "mass", "cost",
-                      "itemtype", "componentclass", "tier", "category"):
-                extracted.setdefault(key, []).append(value)
-                if len(extracted[key]) > 50:
-                    extracted[key] = extracted[key][:50]
-
-    return {
-        "file_path": getattr(member, 'filename', str(filepath)),
-        "root_tag": root.tag,
-        "root_attributes": root_attrs,
-        "element_count": element_count,
-        "content_length": len(content),
-        "extracted_fields": extracted,
-    }
 
 
 def parse_socpak_content(filepath: Path, member) -> Optional[dict]:
@@ -456,45 +562,77 @@ def _write_raw_entries_to_postgres(
     records: list[dict],
     db_session: SessionLocal,
     job_id: str | None = None,
+    phase_id: str | None = None,
 ) -> int:
     """Write raw file metadata entries directly to PostgreSQL.
 
     Each record is tagged with job_id for partitioning (separation between
     extraction jobs). database_tag is stored separately for
-    human-readable display/management.
+    human-readable display/management. phase_id identifies which
+    phase/sub-phase extracted the record.
     """
     from sqlalchemy.exc import IntegrityError
     count = 0
     errors = 0
+    conflicts = 0
     for rec in records:
+        file_path = rec["file_path"]
+        source_file = rec.get("source_file", "")
         try:
             existing = db_session.query(RawEntry).filter(
-                RawEntry.file_path == rec["file_path"],
-                RawEntry.source_file == rec.get("source_file", ""),
+                RawEntry.file_path == file_path,
+                RawEntry.source_file == source_file,
                 RawEntry.job_id == job_id,
+                RawEntry.phase_id == phase_id,
             ).first()
-            if not existing:
-                db_entry = RawEntry(
-                    job_id=job_id,
-                    file_path=rec["file_path"],
-                    compressed_size=rec.get("compressed_size", 0),
-                    file_size=rec.get("file_size", 0),
-                    source_file=rec.get("source_file", ""),
+            if existing:
+                conflicts += 1
+                print(
+                    f"   🔄 EXISTING RawEntry: file_path={file_path} "
+                    f"source_file={source_file} job_id={job_id} phase_id={phase_id} "
+                    f"(skipping, already in DB)",
+                    flush=True,
                 )
-                db_session.add(db_entry)
-                count += 1
+                continue
+            db_entry = RawEntry(
+                job_id=job_id,
+                file_path=file_path,
+                compressed_size=rec.get("compressed_size", 0),
+                file_size=rec.get("file_size", 0),
+                source_file=source_file,
+                phase_id=phase_id,
+            )
+            db_session.add(db_entry)
+            count += 1
+            print(
+                f"   ✅ NEW RawEntry: file_path={file_path} "
+                f"source_file={source_file} job_id={job_id} phase_id={phase_id} "
+                f"size={rec.get('file_size', 0)} compressed={rec.get('compressed_size', 0)}",
+                flush=True,
+            )
         except IntegrityError:
             db_session.rollback()
             errors += 1
+            print(
+                f"   ❌ CONFLICT RawEntry: file_path={file_path} "
+                f"source_file={source_file} job_id={job_id} phase_id={phase_id} "
+                f"(IntegrityError on insert)",
+                flush=True,
+            )
             continue
 
     try:
         db_session.commit()
     except IntegrityError:
         db_session.rollback()
+        errors += 1
 
-    if errors > 0:
-        print(f"   ⚠️  Raw entries sync: {errors} duplicate records skipped", flush=True)
+    if errors > 0 or conflicts > 0:
+        print(
+            f"   📊 Raw entries sync: {count} inserted, {conflicts} existing skipped, "
+            f"{errors} errors for phase_id={phase_id} job_id={job_id}",
+            flush=True,
+        )
     return count
 
 
@@ -502,47 +640,76 @@ def _write_parsed_content_to_postgres(
     records: list[dict],
     db_session: SessionLocal,
     job_id: str | None = None,
+    phase_id: str | None = None,
 ) -> int:
     """Write parsed content directly to PostgreSQL.
 
     Each record is tagged with job_id for partitioning (separation between
     extraction jobs). database_tag is stored separately for
-    human-readable display/management.
+    human-readable display/management. phase_id identifies which
+    phase/sub-phase extracted the record.
     """
     from sqlalchemy.exc import IntegrityError
     count = 0
     errors = 0
+    conflicts = 0
     for rec in records:
+        file_path = rec.get("file_path", "")
         try:
             existing = db_session.query(ParsedContent).filter(
-                ParsedContent.file_path == rec.get("file_path", ""),
+                ParsedContent.file_path == file_path,
                 ParsedContent.job_id == job_id,
+                ParsedContent.phase_id == phase_id,
             ).first()
-            if not existing:
-                db_entry = ParsedContent(
-                    job_id=job_id,
-                    file_path=rec.get("file_path", ""),
-                    content_type=rec.get("content_type"),
-                    root_tag=rec.get("root_tag"),
-                    element_count=rec.get("element_count", 0),
-                    content_length=rec.get("content_length", 0),
-                    parse_error=rec.get("parse_error"),
-                    extracted_fields=rec.get("extracted_fields", {}),
+            if existing:
+                conflicts += 1
+                print(
+                    f"   🔄 EXISTING ParsedContent: file_path={file_path} "
+                    f"job_id={job_id} phase_id={phase_id} (skipping, already in DB)",
+                    flush=True,
                 )
-                db_session.add(db_entry)
-                count += 1
+                continue
+            db_entry = ParsedContent(
+                job_id=job_id,
+                file_path=file_path,
+                content_type=rec.get("content_type"),
+                root_tag=rec.get("root_tag"),
+                element_count=rec.get("element_count", 0),
+                content_length=rec.get("content_length", 0),
+                parse_error=rec.get("parse_error"),
+                extracted_fields=rec.get("extracted_fields", {}),
+                phase_id=phase_id,
+            )
+            db_session.add(db_entry)
+            count += 1
+            print(
+                f"   ✅ NEW ParsedContent: file_path={file_path} "
+                f"job_id={job_id} phase_id={phase_id} "
+                f"type={rec.get('content_type')} elements={rec.get('element_count', 0)}",
+                flush=True,
+            )
         except IntegrityError:
             db_session.rollback()
             errors += 1
+            print(
+                f"   ❌ CONFLICT ParsedContent: file_path={file_path} "
+                f"job_id={job_id} phase_id={phase_id} (IntegrityError on insert)",
+                flush=True,
+            )
             continue
 
     try:
         db_session.commit()
     except IntegrityError:
         db_session.rollback()
+        errors += 1
 
-    if errors > 0:
-        print(f"   ⚠️  Parsed content sync: {errors} duplicate records skipped", flush=True)
+    if errors > 0 or conflicts > 0:
+        print(
+            f"   📊 Parsed content sync: {count} inserted, {conflicts} existing skipped, "
+            f"{errors} errors for phase_id={phase_id} job_id={job_id}",
+            flush=True,
+        )
     return count
 
 
@@ -550,12 +717,14 @@ def _write_dcb_records_to_postgres(
     dcb_records_dict: dict,
     db_session: SessionLocal,
     job_id: str | None = None,
+    phase_id: str | None = None,
 ) -> int:
     """Write DCB records directly to PostgreSQL oam_records table.
 
     Each record is tagged with job_id for partitioning (separation between
     extraction jobs). database_tag is stored separately for
-    human-readable display/management.
+    human-readable display/management. phase_id identifies which
+    phase/sub-phase extracted the record.
 
     Duplicate record_guid values (primary key) are skipped gracefully.
     Commits in batches of 1000 so only conflicting records are lost,
@@ -566,6 +735,7 @@ def _write_dcb_records_to_postgres(
     from sqlalchemy.exc import IntegrityError
     count = 0
     errors = 0
+    conflicts = 0
     batch_size = 1000
     batch_count = 0
     for guid, rec_dict in dcb_records_dict.items():
@@ -573,42 +743,65 @@ def _write_dcb_records_to_postgres(
             record_type = rec_dict.get("__type", "")
             p4k_path = rec_dict.get("__path", "")
             record_guid_str = str(guid)
-            
+
             # Try to parse as UUID for the UUID column
             try:
                 guid_uuid = UUIDType(record_guid_str)
             except (ValueError, AttributeError):
                 guid_uuid = None
-            
+
             # Check if already exists
             existing = db_session.query(OamRecord).filter(
                 OamRecord.record_guid == record_guid_str,
                 OamRecord.job_id == job_id,
+                OamRecord.phase_id == phase_id,
             ).first()
-            if not existing:
-                db_entry = OamRecord(
-                    record_guid=guid_uuid if guid_uuid else record_guid_str,
-                    job_id=job_id,
-                    record_type=record_type,
-                    p4k_path=p4k_path,
-                    is_valid=True,
+            if existing:
+                conflicts += 1
+                print(
+                    f"   🔄 EXISTING OamRecord: record_guid={record_guid_str} "
+                    f"p4k_path={p4k_path} job_id={job_id} phase_id={phase_id} "
+                    f"(skipping, already in DB)",
+                    flush=True,
                 )
-                db_session.add(db_entry)
-                count += 1
-                batch_count += 1
-                
-                # Commit in batches so only conflicting records are lost,
-                # not the entire batch
-                if batch_count >= batch_size:
-                    try:
-                        db_session.commit()
-                    except IntegrityError:
-                        db_session.rollback()
-                    batch_count = 0
+                continue
+            db_entry = OamRecord(
+                record_guid=guid_uuid if guid_uuid else record_guid_str,
+                job_id=job_id,
+                record_type=record_type,
+                p4k_path=p4k_path,
+                is_valid=True,
+                phase_id=phase_id,
+            )
+            db_session.add(db_entry)
+            count += 1
+            batch_count += 1
+            print(
+                f"   ✅ NEW OamRecord: record_guid={record_guid_str} "
+                f"p4k_path={p4k_path} job_id={job_id} phase_id={phase_id} "
+                f"type={record_type}",
+                flush=True,
+            )
+
+            # Commit in batches so only conflicting records are lost,
+            # not the entire batch
+            if batch_count >= batch_size:
+                try:
+                    db_session.commit()
+                except IntegrityError:
+                    db_session.rollback()
+                    errors += 1
+                batch_count = 0
         except IntegrityError:
             # Duplicate record_guid (primary key) - rollback poisoned session
             db_session.rollback()
             errors += 1
+            print(
+                f"   ❌ CONFLICT OamRecord: record_guid={record_guid_str} "
+                f"p4k_path={p4k_path} job_id={job_id} phase_id={phase_id} "
+                f"(IntegrityError on insert)",
+                flush=True,
+            )
             continue
 
     # Final commit for remaining records
@@ -616,10 +809,134 @@ def _write_dcb_records_to_postgres(
         db_session.commit()
     except IntegrityError:
         db_session.rollback()
+        errors += 1
 
-    if errors > 0:
-        print(f"   ⚠️  DCB sync: {errors} duplicate records skipped", flush=True)
+    if errors > 0 or conflicts > 0:
+        print(
+            f"   📊 DCB records sync: {count} inserted, {conflicts} existing skipped, "
+            f"{errors} errors for phase_id={phase_id} job_id={job_id}",
+            flush=True,
+        )
     return count
+
+
+# ─── Phase 2 Cherry-Pick Helpers ──────────────────────────────────────
+
+def _resolve_dcb_paths_to_filter(
+    db_session_factory: Optional[callable],
+    job_id: Optional[str],
+    content_filter: Dict[str, Any],
+) -> Set[str]:
+    """Resolve DCB record filters to a set of p4k paths that Phase 2 should process.
+
+    Queries the oam_records table (populated by Phase 0) for records matching
+    the content_filter criteria, then returns their p4k_path values. Phase 2
+    will only parse files whose paths are in this set.
+
+    Args:
+        db_session_factory: PostgreSQL session factory
+        job_id: Extraction job ID (for partitioning)
+        content_filter: Filter dict with keys:
+            - record_types: list of DCB record_type values (e.g. ["ItemTypeDefinition"])
+            - item_type_ids: list of SItemDefinition.Type integer values
+            - subtype_ids: list of SItemDefinition.SubType integer values
+            - path_patterns: list of glob-style path patterns (e.g. ["*/Items/*"])
+
+    Returns:
+        Set of p4k_path strings to include in Phase 2 parsing.
+        Empty set means no DCB-based filtering (path_patterns only).
+    """
+    if not db_session_factory:
+        return set()
+
+    paths: Set[str] = set()
+
+    # Build query conditions from filter criteria
+    conditions = []
+    params: Dict[str, Any] = {}
+
+    record_types = content_filter.get("record_types", [])
+    item_type_ids = content_filter.get("item_type_ids", [])
+    subtype_ids = content_filter.get("subtype_ids", [])
+
+    if record_types:
+        conditions.append("record_type = ANY(:record_types)")
+        params["record_types"] = record_types
+    if item_type_ids:
+        conditions.append("item_type_id = ANY(:item_type_ids)")
+        params["item_type_ids"] = item_type_ids
+    if subtype_ids:
+        conditions.append("subtype_id = ANY(:subtype_ids)")
+        params["subtype_ids"] = subtype_ids
+
+    if not conditions:
+        return paths  # No DCB-based filtering
+
+    where_clause = " AND ".join(conditions)
+    if job_id:
+        where_clause += " AND job_id = :job_id"
+        params["job_id"] = job_id
+
+    try:
+        db = db_session_factory()
+        try:
+            from sqlalchemy import text
+            query = text(f"SELECT DISTINCT p4k_path FROM oam_records WHERE {where_clause} AND p4k_path IS NOT NULL")
+            result = db.execute(query, params).fetchall()
+            for row in result:
+                if row[0]:
+                    paths.add(row[0])
+        finally:
+            db.close()
+    except Exception as exc:
+        print(f"⚠️  DCB path resolution failed: {exc}", flush=True)
+
+    return paths
+
+
+def _path_matches_filter(
+    file_path: str,
+    content_filter: Dict[str, Any],
+    dcb_paths: Set[str],
+) -> bool:
+    """Check if a file path matches the Phase 2 content filter.
+
+    A file passes if:
+    1. Its path is in the DCB-resolved path set (if DCB filtering was configured), OR
+    2. Its path matches any of the path_patterns glob patterns
+
+    If neither DCB filtering nor path_patterns are configured, all files pass.
+
+    Args:
+        file_path: The file path from the p4k archive (e.g. "Data/Items/Weapons/AEGS_Gladius.xml")
+        content_filter: Filter dict (may contain "path_patterns")
+        dcb_paths: Pre-resolved set of p4k paths from DCB filtering
+
+    Returns:
+        True if the file should be processed in Phase 2.
+    """
+    path_patterns = content_filter.get("path_patterns", [])
+    has_dcb_filter = bool(dcb_paths)
+    has_pattern_filter = bool(path_patterns)
+
+    # No filters configured → process everything
+    if not has_dcb_filter and not has_pattern_filter:
+        return True
+
+    # DCB path match
+    if has_dcb_filter and file_path in dcb_paths:
+        return True
+
+    # Path pattern match (glob-style)
+    if has_pattern_filter:
+        import fnmatch
+        lower_path = file_path.lower()
+        for pattern in path_patterns:
+            if fnmatch.fnmatch(lower_path, pattern.lower()):
+                return True
+
+    return False
+
 
 def run_extraction_pipeline(
     input_folder: Path,
@@ -641,6 +958,10 @@ def run_extraction_pipeline(
     phase_complete_callback: Optional[callable] = None,
     db_session_factory: Optional[callable] = None,  # PostgreSQL session factory
     job_id: Optional[str] = None,  # Job ID for extraction partitioning
+    phase_config: Optional[Dict[str, bool]] = None,  # Which phases to run: {"phase_0_dcb": true, "phase_1_metadata": true, "phase_2_content": false}
+    completed_phases: Optional[list] = None,  # Phases already completed in a previous run
+    content_filter: Optional[Dict[str, Any]] = None,  # Phase 2 cherry-pick filter: {"path_patterns": [...], "record_types": [...], "item_type_ids": [...], "subtype_ids": [...]}
+    validate_correct: Optional[Dict[str, bool]] = None,  # {phase: True} means phase was already completed, do validate/correct instead of full re-extraction
 ) -> Dict[str, str]:
     """Run the full OAMv2 extraction pipeline with sectioned processing, caching, and streaming.
 
@@ -652,6 +973,11 @@ def run_extraction_pipeline(
     into SQLite with no intermediate list (OOM-safe).
 
     Phase 2: Content parsing for XML/socpak files (optional).
+
+    PHASE CONFIGURATION:
+    - phase_config controls which phases run. If omitted, defaults to phase_0_dcb + phase_1_metadata.
+    - Phase ordering is enforced: phase_2_content requires phase_0_dcb AND phase_1_metadata.
+    - phase_2_content cannot run without phase_0_dcb and phase_1_metadata first.
 
     SECTIONED PROCESSING:
     - Each .p4k file is processed as an individual section
@@ -684,6 +1010,10 @@ def run_extraction_pipeline(
         parse_dcb: Whether to parse Game2.dcb from within Data.p4k (Phase 0)
         dcb_sync_callback: Callback to sync DCB records to PostgreSQL
         phase_complete_callback: Callback to report phase completion to backend
+        db_session_factory: Optional[callable] = None,  # PostgreSQL session factory
+        job_id: Optional[str] = None,  # Job ID for extraction partitioning
+        phase_config: Optional[Dict[str, bool]] = None — which phases to run (default: phase_0_dcb + phase_1_metadata)
+        completed_phases: Optional[list] = None — phases already completed (for restart/resume)
 
     Returns:
         Dict with status, counts, and database paths
@@ -691,7 +1021,33 @@ def run_extraction_pipeline(
     import sqlite3
     import os
 
-    # ① Step 1: Discover .p4k files
+    # ── Phase configuration validation and defaults ──
+    DEFAULT_PHASE_CONFIG = {
+        "phase_0_dcb": True,
+        "phase_1_metadata": True,
+        "phase_2_content": False,
+    }
+    phase_config = phase_config if phase_config is not None else dict(DEFAULT_PHASE_CONFIG)
+
+    # Validate ordering: phase_2_content requires phase_0_dcb AND phase_1_metadata
+    if phase_config.get("phase_2_content", False):
+        if not phase_config.get("phase_0_dcb", False):
+            raise ValueError("phase_2_content requires phase_0_dcb to be enabled")
+        if not phase_config.get("phase_1_metadata", False):
+            raise ValueError("phase_2_content requires phase_1_metadata to be enabled")
+
+    # Determine which phases are enabled
+    phase_0_enabled = phase_config.get("phase_0_dcb", False)
+    phase_1_enabled = phase_config.get("phase_1_metadata", False)
+    phase_2_enabled = phase_config.get("phase_2_content", False)
+
+    # Build set of already-completed phases (cache + passed-in)
+    completed_phases: Set[str] = set(completed_phases or [])
+
+    # Validate/correct phases: phases already completed but re-requested for validation
+    validate_correct_map: Dict[str, bool] = validate_correct or {}
+
+    # ── Step 1: Discover .p4k files
     all_p4k_files = sorted(input_folder.rglob("*.p4k"))
 
     if max_files > 0:
@@ -712,11 +1068,6 @@ def run_extraction_pipeline(
     processed_cache: Set[str] = set()
     for fp in state.get("processed_files", {}):
         processed_cache.add(fp)
-
-    # Build set of already-completed phases (cache)
-    completed_phases: Set[str] = set()
-    for phase in state.get("completed_phases", []):
-        completed_phases.add(phase)
 
     # When overwrite=True, clear processed cache so all files are re-processed
     if overwrite:
@@ -740,6 +1091,10 @@ def run_extraction_pipeline(
     if completed_phases:
         print(f"✅ Already completed phases: {', '.join(sorted(completed_phases))}")
 
+    # Report which phases are enabled/disabled
+    enabled_phases = [p for p in ["phase_0_dcb", "phase_1_metadata", "phase_2_content"] if phase_config.get(p, False)]
+    print(f"📋 Enabled phases: {', '.join(enabled_phases)}")
+
     if not remaining_files:
         return {
             "status": "success",
@@ -761,7 +1116,7 @@ def run_extraction_pipeline(
     dcb_obj = None
     phase_0_complete = "phase_0_dcb" in completed_phases
 
-    if parse_dcb and not phase_0_complete:
+    if phase_0_enabled and parse_dcb and (not phase_0_complete or validate_correct.get("phase_0_dcb", False)):
         dcb_found = False
         for p4k_file in p4k_files:
             try:
@@ -820,7 +1175,7 @@ def run_extraction_pipeline(
         if db_session_factory:
             db = db_session_factory()
             try:
-                count = _write_dcb_records_to_postgres(dcb_records_dict, db, job_id=job_id)
+                count = _write_dcb_records_to_postgres(dcb_records_dict, db, job_id=job_id, phase_id="phase_0_dcb")
                 print(f"   💾 Stored {count:,} DCB records in PostgreSQL oam_records")
             except Exception as exc:
                 print(f"   ⚠️  Failed to store DCB records in PostgreSQL: {exc}", flush=True)
@@ -912,7 +1267,23 @@ def run_extraction_pipeline(
                 if progress_callback:
                     progress_callback(round(overall_pct, 1), str(p4k_file.name))
 
-            if parse_content and HAS_SCDATATOOLS:
+            # ── Phase 1: File Metadata Extraction ──
+            if phase_1_enabled and ("phase_1_metadata" not in completed_phases or validate_correct_map.get("phase_1_metadata", False)):
+                # Compute file key for state tracking (intra-file resume)
+                file_key = str(p4k_file.resolve())
+                file_state = state.get("processed_files", {}).get(file_key, {})
+                skip_count = file_state.get("entries_processed", 0) or 0
+
+                def post_commit_checkpoint(current_count: int, total_entries: int) -> None:
+                    """Save intra-file progress to state at each commit boundary."""
+                    state.setdefault("processed_files", {})[file_key] = {
+                        "processed_at": time.time(),
+                        "entries_processed": current_count,
+                        "total_entries": total_entries,
+                    }
+                    state["total_records"] = total_metadata
+                    _save_state(state_path, state)
+
                 # Stream metadata directly into SQLite with intra-file progress
                 files_start = total_metadata
                 inserted = parse_p4k_archive_streaming(
@@ -920,13 +1291,15 @@ def run_extraction_pipeline(
                     db_session_factory=db_session_factory,
                     commit_every=commit_every,
                     record_progress_callback=record_progress,
+                    post_commit_callback=post_commit_checkpoint,
                     job_id=job_id,
+                    skip_count=skip_count,
+                    phase_id="phase_1_metadata",
                 )
                 total_metadata += inserted
 
                 # Record Phase 1 status (file metadata extraction complete)
                 _record_phase_status(
-                    
                     phase_name="phase_1_metadata",
                     section_file=str(p4k_file.name),
                     records_count=inserted,
@@ -938,96 +1311,251 @@ def run_extraction_pipeline(
                     },
                 )
 
-                # Phase 2: content parsing (re-opens p4k for content reads)
-                content_count = 0
-                with P4KFile(p4k_file) as p4k:
-                    for member in p4k.filelist:
-                        if content_count >= max_content_files:
-                            break
-                        if member.is_dir():
-                            continue
+            # ── Phase 2: Content Parsing ──
+            if phase_2_enabled and ("phase_2_content" not in completed_phases or validate_correct_map.get("phase_2_content", False)):
+                # Requires Phase 0 and Phase 1 to be completed first
+                # Phase 2 dependency check: phase_0_dcb AND phase_1_metadata must be complete
+                # (either in completed_phases or being re-validated)
+                phase_0_done = "phase_0_dcb" in completed_phases or validate_correct_map.get("phase_0_dcb", False)
+                phase_1_done = "phase_1_metadata" in completed_phases or validate_correct_map.get("phase_1_metadata", False)
+                if not phase_0_done or not phase_1_done:
+                    print(
+                        f"   ⚠️  Phase 2 content parsing skipped for {p4k_file.name}: "
+                        f"Phase 0 (DCB) or Phase 1 (metadata) not yet completed",
+                        flush=True,
+                    )
+                else:
+                    content_count = 0
+                    sub_phase_counts: Dict[str, int] = {}
 
-                        fp = member.filename.lower()
-                        if fp.endswith(".xml"):
-                            parsed = parse_xml_content(p4k_file, member)
-                            if parsed and db_session_factory:
+                    # ── Cherry-pick: resolve DCB paths for content filter and sub-phases ──
+                    dcb_filter_paths: Set[str] = set()
+                    sub_phase_paths: Dict[str, Set[str]] = {}
+                    if content_filter and db_session_factory:
+                        # Global content filter paths
+                        if not hasattr(run_extraction_pipeline, "_dcb_filter_paths"):
+                            run_extraction_pipeline._dcb_filter_paths = (
+                                _resolve_dcb_paths_to_filter(
+                                    db_session_factory,
+                                    job_id,
+                                    content_filter,
+                                )
+                            )
+                            dcb_filter_paths = run_extraction_pipeline._dcb_filter_paths
+                            if dcb_filter_paths:
+                                print(
+                                    f"   🔍 Phase 2 cherry-pick: {len(dcb_filter_paths)} "
+                                    f"DCB paths matched global content filter",
+                                    flush=True,
+                                )
+
+                        # Per-sub-phase DCB paths
+                        sub_phases = content_filter.get("sub_phases", []) or []
+                        for sp in sub_phases:
+                            if not sp.get("enabled", True):
+                                continue
+                            sp_name = sp.get("name", "unnamed")
+                            sp_paths = _resolve_dcb_paths_to_filter(
+                                db_session_factory,
+                                job_id,
+                                {
+                                    "record_types": sp.get("record_types", []),
+                                    "item_type_ids": sp.get("item_type_ids", []),
+                                    "subtype_ids": sp.get("subtype_ids", []),
+                                },
+                            )
+                            sub_phase_paths[sp_name] = sp_paths
+                            if sp_paths:
+                                print(
+                                    f"   🔍 Phase 2 sub-phase '{sp_name}': {len(sp_paths)} "
+                                    f"DCB paths matched",
+                                    flush=True,
+                                )
+
+                    with P4KFile(p4k_file) as p4k:
+                        for member in p4k.filelist:
+                            if content_count >= max_content_files:
+                                break
+                            if member.is_dir():
+                                continue
+
+                            fp = member.filename.lower()
+
+                            # ── Determine which sub-phases this file matches ──
+                            matching_sub_phases: list[str] = []
+                            if content_filter:
+                                sub_phases = content_filter.get("sub_phases", []) or []
+                                if sub_phases:
+                                    # File must match at least one sub-phase to be parsed
+                                    for sp in sub_phases:
+                                        if not sp.get("enabled", True):
+                                            continue
+                                        sp_name = sp.get("name", "unnamed")
+                                        if _path_matches_filter(
+                                            fp,
+                                            sp,
+                                            sub_phase_paths.get(sp_name, set()),
+                                        ):
+                                            matching_sub_phases.append(sp_name)
+
+                                    if not matching_sub_phases:
+                                        # Also check global filter if no sub-phases matched
+                                        if not _path_matches_filter(
+                                            fp,
+                                            content_filter,
+                                            dcb_filter_paths,
+                                        ):
+                                            continue
+                                else:
+                                    # No sub-phases defined, use global filter
+                                    if not _path_matches_filter(
+                                        fp,
+                                        content_filter,
+                                        dcb_filter_paths,
+                                    ):
+                                        continue
+
+                            if fp.endswith(".xml"):
                                 try:
-                                    db = db_session_factory()
-                                    db_entry = ParsedContent(
-                                        file_path=parsed.get("file_path", ""),
-                                        content_type=parsed.get("content_type", "unknown"),
-                                        root_tag=parsed.get("root_tag", ""),
-                                        element_count=parsed.get("element_count", 0),
-                                        content_length=parsed.get("content_length", 0),
-                                        parse_error=parsed.get("parse_error", None),
-                                        extracted_fields=parsed.get("extracted_fields", {}),
+                                    parsed = parse_xml_content(p4k_file, member)
+                                except Exception as exc:
+                                    print(
+                                        f"   ⚠️  Phase 2 XML parse error for {member.filename}: {exc}",
+                                        flush=True,
                                     )
-                                    db.add(db_entry)
-                                    db.commit()
-                                    db.close()
-                                except Exception:
-                                    pass
-                                content_count += 1
-                        elif fp.endswith(".socpak"):
-                            parsed = parse_socpak_content(p4k_file, member)
-                            if parsed and db_session_factory:
+                                    parsed = None
+                                if parsed and db_session_factory:
+                                    # Store once per matching sub-phase
+                                    phases_to_store = matching_sub_phases or ["phase_2_content"]
+                                    for sp_name in phases_to_store:
+                                        try:
+                                            db = db_session_factory()
+                                            db_entry = ParsedContent(
+                                                file_path=parsed.get("file_path", ""),
+                                                content_type=parsed.get("content_type", "unknown"),
+                                                root_tag=parsed.get("root_tag", ""),
+                                                element_count=parsed.get("element_count", 0),
+                                                content_length=parsed.get("content_length", 0),
+                                                parse_error=parsed.get("parse_error", None),
+                                                extracted_fields={
+                                                    **parsed.get("extracted_fields", {}),
+                                                    "_sub_phase": sp_name,
+                                                },
+                                                phase_id=sp_name,
+                                            )
+                                            db.add(db_entry)
+                                            db.commit()
+                                            db.close()
+                                        except Exception:
+                                            pass
+                                    content_count += 1
+                                    for sp_name in phases_to_store:
+                                        sub_phase_counts[sp_name] = (
+                                            sub_phase_counts.get(sp_name, 0) + 1
+                                        )
+                            elif fp.endswith(".socpak"):
                                 try:
-                                    db = db_session_factory()
-                                    db_entry = ParsedContent(
-                                        file_path=parsed.get("file_path", ""),
-                                        content_type=parsed.get("content_type", "unknown"),
-                                        root_tag=parsed.get("root_tag", ""),
-                                        element_count=parsed.get("element_count", 0),
-                                        content_length=parsed.get("content_length", 0),
-                                        parse_error=parsed.get("parse_error", None),
-                                        extracted_fields=parsed.get("extracted_fields", {}),
+                                    parsed = parse_socpak_content(p4k_file, member)
+                                except Exception as exc:
+                                    print(
+                                        f"   ⚠️  Phase 2 SocPak parse error for {member.filename}: {exc}",
+                                        flush=True,
                                     )
-                                    db.add(db_entry)
-                                    db.commit()
-                                    db.close()
-                                except Exception:
-                                    pass
-                                content_count += 1
+                                    parsed = None
+                                if parsed and db_session_factory:
+                                    phases_to_store = matching_sub_phases or ["phase_2_content"]
+                                    for sp_name in phases_to_store:
+                                        try:
+                                            db = db_session_factory()
+                                            db_entry = ParsedContent(
+                                                file_path=parsed.get("file_path", ""),
+                                                content_type=parsed.get("content_type", "unknown"),
+                                                root_tag=parsed.get("root_tag", ""),
+                                                element_count=parsed.get("element_count", 0),
+                                                content_length=parsed.get("content_length", 0),
+                                                parse_error=parsed.get("parse_error", None),
+                                                extracted_fields={
+                                                    **parsed.get("extracted_fields", {}),
+                                                    "_sub_phase": sp_name,
+                                                },
+                                                phase_id=sp_name,
+                                            )
+                                            db.add(db_entry)
+                                            db.commit()
+                                            db.close()
+                                        except Exception:
+                                            pass
+                                    content_count += 1
+                                    for sp_name in phases_to_store:
+                                        sub_phase_counts[sp_name] = (
+                                            sub_phase_counts.get(sp_name, 0) + 1
+                                        )
 
-                total_content += content_count
+                    total_content += content_count
+                    if sub_phase_counts:
+                        counts_str = ", ".join(
+                            f"{k}={v}" for k, v in sub_phase_counts.items()
+                        )
+                        print(
+                            f"   📊 Phase 2 sub-phase counts for {p4k_file.name}: {counts_str}",
+                            flush=True,
+                        )
 
-                # Record Phase 2 status (content parsing complete)
-                _record_phase_status(
-                    
-                    phase_name="phase_2_content",
-                    section_file=str(p4k_file.name),
-                    records_count=content_count,
-                    status="completed",
-                    details={
-                        "p4k_file": str(p4k_file),
-                        "phase": "content_parsing",
-                        "content_files_parsed": content_count,
-                    },
-                )
-            else:
-                inserted = parse_p4k_archive_streaming(
-                    p4k_file,
-                    db_session_factory=db_session_factory,
-                    commit_every=commit_every,
-                    record_progress_callback=record_progress,
-                    job_id=job_id,
-                )
-                total_metadata += inserted
+                    # Record Phase 2 status (content parsing complete)
+                    _record_phase_status(
+                        phase_name="phase_2_content",
+                        section_file=str(p4k_file.name),
+                        records_count=content_count,
+                        status="completed",
+                        details={
+                            "p4k_file": str(p4k_file),
+                            "phase": "content_parsing",
+                            "content_files_parsed": content_count,
+                        },
+                    )
+            elif not phase_2_enabled:
+                # Phase 2 not enabled - run Phase 1 metadata-only parsing
+                if phase_1_enabled and "phase_1_metadata" not in completed_phases:
+                    # Compute file key for state tracking (intra-file resume)
+                    file_key = str(p4k_file.resolve())
+                    file_state = state.get("processed_files", {}).get(file_key, {})
+                    skip_count = file_state.get("entries_processed", 0) or 0
 
-                # Record Phase 1 status (file metadata extraction complete, no content parsing)
-                _record_phase_status(
-                    
-                    phase_name="phase_1_metadata",
-                    section_file=str(p4k_file.name),
-                    records_count=inserted,
-                    status="completed",
-                    details={
-                        "p4k_file": str(p4k_file),
-                        "phase": "file_metadata_extraction",
-                        "records_inserted": inserted,
-                        "content_parsing_skipped": True,
-                    },
-                )
+                    def post_commit_checkpoint(current_count: int, total_entries: int) -> None:
+                        """Save intra-file progress to state at each commit boundary."""
+                        state.setdefault("processed_files", {})[file_key] = {
+                            "processed_at": time.time(),
+                            "entries_processed": current_count,
+                            "total_entries": total_entries,
+                        }
+                        state["total_records"] = total_metadata
+                        _save_state(state_path, state)
+
+                    inserted = parse_p4k_archive_streaming(
+                        p4k_file,
+                        db_session_factory=db_session_factory,
+                        commit_every=commit_every,
+                        record_progress_callback=record_progress,
+                        post_commit_callback=post_commit_checkpoint,
+                        job_id=job_id,
+                        skip_count=skip_count,
+                        phase_id="phase_1_metadata",
+                    )
+                    total_metadata += inserted
+
+                    # Record Phase 1 status (file metadata extraction complete, no content parsing)
+                    _record_phase_status(
+                        phase_name="phase_1_metadata",
+                        section_file=str(p4k_file.name),
+                        records_count=inserted,
+                        status="completed",
+                        details={
+                            "p4k_file": str(p4k_file),
+                            "phase": "file_metadata_extraction",
+                            "records_inserted": inserted,
+                            "content_parsing_skipped": True,
+                        },
+                    )
 
             # Commit after each section (file) — crash-safe boundary
 

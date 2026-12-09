@@ -22,6 +22,19 @@ interface ExtractionJobInfo {
   record_counts?: Record<string, number>;
   pause_at_transition?: boolean;
   db_lock?: boolean;
+  phase_config?: {
+    phase_0_dcb?: boolean;
+    phase_1_metadata?: boolean;
+    phase_2_content?: boolean;
+  };
+  content_filter?: {
+    sub_phases?: Array<{
+      name: string;
+      enabled?: boolean;
+      path_patterns?: string[];
+      record_types?: string[];
+    }>;
+  };
 }
 
 interface JobHistoryControlProps {
@@ -239,6 +252,14 @@ function JobHistoryControl({ isDarkTheme = true }: JobHistoryControlProps) {
                   <span style={{ fontSize: '0.65rem', color: colors.textMuted }}>
                     {job.environment} • Build {job.build_number || '—'}
                   </span>
+                  {job.content_filter?.sub_phases?.length > 0 && (
+                    <div style={{ fontSize: '0.6rem', color: colors.accent, marginTop: '0.05rem' }}>
+                      {job.content_filter.sub_phases
+                        .filter((sp: any) => sp.enabled)
+                        .map((sp: any) => sp.name)
+                        .join(' • ')}
+                    </div>
+                  )}
                   <span style={{ fontSize: '0.65rem', color: colors.textMuted }}>
                     Requested: {formatTime(job.requested_at)}
                   </span>
