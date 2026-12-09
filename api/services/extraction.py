@@ -604,12 +604,6 @@ def _write_raw_entries_to_postgres(
             )
             db_session.add(db_entry)
             count += 1
-            print(
-                f"   ✅ NEW RawEntry: file_path={file_path} "
-                f"source_file={source_file} job_id={job_id} phase_id={phase_id} "
-                f"size={rec.get('file_size', 0)} compressed={rec.get('compressed_size', 0)}",
-                flush=True,
-            )
         except IntegrityError:
             db_session.rollback()
             errors += 1
@@ -682,12 +676,6 @@ def _write_parsed_content_to_postgres(
             )
             db_session.add(db_entry)
             count += 1
-            print(
-                f"   ✅ NEW ParsedContent: file_path={file_path} "
-                f"job_id={job_id} phase_id={phase_id} "
-                f"type={rec.get('content_type')} elements={rec.get('element_count', 0)}",
-                flush=True,
-            )
         except IntegrityError:
             db_session.rollback()
             errors += 1
@@ -776,12 +764,6 @@ def _write_dcb_records_to_postgres(
             db_session.add(db_entry)
             count += 1
             batch_count += 1
-            print(
-                f"   ✅ NEW OamRecord: record_guid={record_guid_str} "
-                f"p4k_path={p4k_path} job_id={job_id} phase_id={phase_id} "
-                f"type={record_type}",
-                flush=True,
-            )
 
             # Commit in batches so only conflicting records are lost,
             # not the entire batch
@@ -1217,6 +1199,7 @@ def run_extraction_pipeline(
                 status="completed",
                 progress=10.0,
                 records_count=total_dcb_records,
+                completed_phases=list(completed_phases),
                 details={
                     "phase": "phase_0_dcb",
                     "phase_name": "DCB Parsing",
@@ -1640,6 +1623,7 @@ def run_extraction_pipeline(
                     status="completed",
                     progress=60.0,
                     records_count=total_metadata,
+                    completed_phases=list(completed_phases),
                     details={
                         "phase": "phase_1_metadata",
                         "phase_name": "File Metadata Extraction",
@@ -1660,6 +1644,7 @@ def run_extraction_pipeline(
                     status="completed",
                     progress=90.0,
                     records_count=total_content,
+                    completed_phases=list(completed_phases),
                     details={
                         "phase": "phase_2_content",
                         "phase_name": "Content Parsing",
@@ -1683,6 +1668,7 @@ def run_extraction_pipeline(
         "total_metadata_records": total_metadata,
         "total_content_records": total_content,
         "total_dcb_records": total_dcb_records,
+        "completed_phases": list(completed_phases),
         "databases_created": {
             "raw_entries": "postgresql://raw_entries",
             "parsed_content": "postgresql://parsed_content",

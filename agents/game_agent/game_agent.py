@@ -998,6 +998,32 @@ class GameAgent(OAMBaseAgent):
                         result.get("p4k_files_scanned", 0),
                         total_metadata,
                     )
+                    # Final job status update — mark as completed with all phases
+                    completed_phases = result.get("completed_phases", [])
+                    try:
+                        self._post_json(f"/agents/jobs/{job_id}/status", {
+                            "status": "completed",
+                            "progress": 100.0,
+                            "current_phase": "complete",
+                            "completed_phases": completed_phases,
+                            "record_counts": {
+                                "phase": "complete",
+                                "status": "completed",
+                                "records_count": total_metadata + total_content + total_dcb,
+                                "details": {
+                                    "metadata_records": total_metadata,
+                                    "content_records": total_content,
+                                    "dcb_records": total_dcb,
+                                    "phases_completed": completed_phases,
+                                },
+                            },
+                        })
+                    except Exception as exc:
+                        self.logger.warning(
+                            "Failed to report final job status for %s: %s",
+                            job_id, exc,
+                            extra={"agent_id": self.agent_id},
+                        )
                     # Log extraction completion
                     log_operation(
                         self.agent_id,
@@ -1372,6 +1398,7 @@ class GameAgent(OAMBaseAgent):
                         "current_phase": "completed",
                         "databases_created": db_paths,
                         "record_counts": {"raw": total_metadata},
+                        "completed_phases": result.get("completed_phases", []),
                     })
                 except Exception as exc:
                     self.logger.warning(
@@ -1798,7 +1825,8 @@ class GameAgent(OAMBaseAgent):
             )
 
     def _sync_phase_to_postgres(self, phase: str, status: str, progress: float,
-                                records_count: int, details: Dict[str, Any]) -> None:
+                                records_count: int, details: Dict[str, Any],
+                                completed_phases: Optional[List[str]] = None) -> None:
         """Report phase completion to Core backend via HTTP API.
 
         Reports phase completion to Core so the UI can show real-time
@@ -1811,6 +1839,7 @@ class GameAgent(OAMBaseAgent):
             progress: Overall extraction progress percentage (0-100)
             records_count: Number of records processed in this phase
             details: Additional phase details dict
+            completed_phases: List of completed phase names to persist
         """
         if not self._current_extraction_job_id:
             self.logger.warning(
@@ -1821,7 +1850,7 @@ class GameAgent(OAMBaseAgent):
             return
 
         try:
-            self._post_json(f"/agents/jobs/{self._current_extraction_job_id}/status", {
+            payload = {
                 "status": status,
                 "progress": round(progress, 1),
                 "current_phase": phase,
@@ -1831,7 +1860,11 @@ class GameAgent(OAMBaseAgent):
                     "records_count": records_count,
                     "details": details,
                 },
-            })
+            }
+            if completed_phases is not None:
+                payload["completed_phases"] = completed_phases
+
+            self._post_json(f"/agents/jobs/{self._current_extraction_job_id}/status", payload)
             self.logger.info(
                 "Reported phase %s (%s) to Core via HTTP API",
                 phase, status,
