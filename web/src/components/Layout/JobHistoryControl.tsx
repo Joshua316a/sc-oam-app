@@ -282,6 +282,11 @@ function JobHistoryControl({ isDarkTheme = true }: JobHistoryControlProps) {
                   <span style={{ fontSize: '0.65rem', color: colors.textMuted }}>
                     Phase: {job.current_phase || '—'}
                   </span>
+                  {job.completed_phases?.length > 0 && (
+                    <span style={{ fontSize: '0.65rem', color: colors.accent }}>
+                      Phases: {job.completed_phases.join(', ')}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: '0.65rem', color: colors.textMuted }}>
                   {dbList}
