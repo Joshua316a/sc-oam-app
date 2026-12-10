@@ -882,6 +882,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Build</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Status</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '110px' }}>Phases</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Time</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Records</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '120px' }}>Actions</th>
@@ -924,6 +925,71 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                                     {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
                                   </div>
                                 </div>
+                              </td>
+                              {/* Phases column */}
+                              <td style={{ padding: '0.2rem', fontSize: '0.6rem', display: 'flex', flexDirection: 'column', gap: '0.15rem' }}>
+                                {(['phase_0_dcb', 'phase_1_metadata', 'phase_2_content'] as const).map((phaseKey, idx) => {
+                                  const phaseLabels: Record<string, string> = {
+                                    phase_0_dcb: 'P0 — DCB',
+                                    phase_1_metadata: 'P1 — Metadata',
+                                    phase_2_content: 'P2 — Content',
+                                  };
+                                  const phaseEnabled = !!(job.phase_config?.[phaseKey]);
+                                  const phaseCompleted = (job.completed_phases || []).includes(phaseKey);
+                                  const phaseRecords = job.record_counts?.phase === phaseKey ? job.record_counts.records_count : null;
+                                  const phaseStatus = phaseCompleted ? 'completed' : phaseEnabled ? 'pending' : 'disabled';
+                                  const isHovered = hoveredPhase === `${job.job_id}-${phaseKey}`;
+                                  return (
+                                    <div
+                                      key={phaseKey}
+                                      style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: '0.2rem' }}
+                                      onMouseEnter={() => setHoveredPhase(`${job.job_id}-${phaseKey}`)}
+                                      onMouseLeave={() => setHoveredPhase(null)}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={phaseEnabled || phaseCompleted}
+                                        disabled
+                                        style={{
+                                          width: '12px',
+                                          height: '12px',
+                                          accentColor: phaseCompleted ? '#4caf50' : accentOrange,
+                                        }}
+                                      />
+                                      <span
+                                        style={{
+                                          fontSize: '0.55rem',
+                                          fontWeight: '600',
+                                          color: phaseCompleted ? '#4caf50' : phaseEnabled ? textPrimary : textMuted,
+                                        }}
+                                      >
+                                        {phaseLabels[phaseKey]}
+                                      </span>
+                                      {/* Hover popup */}
+                                      {isHovered && (
+                                        <div style={{
+                                          position: 'absolute',
+                                          top: '110%',
+              left: 0,
+              marginTop: '0.25rem',
+              padding: '0.5rem',
+              background: '#1a1a2a',
+              border: '1px solid #3a3a4a',
+              borderRadius: '0.375rem',
+              zIndex: 30,
+              fontSize: '0.65rem',
+              pointerEvents: 'none',
+              whiteSpace: 'nowrap',
+              minWidth: '140px',
+            }}>
+              <div style={{ marginBottom: '0.125rem', fontWeight: '600', color: textPrimary }}>{phaseLabels[phaseKey]}</div>
+              <div style={{ color: textMuted }}>Records: {phaseRecords ? phaseRecords.toLocaleString() : '—'}</div>
+              <div style={{ color: phaseCompleted ? '#4caf50' : phaseEnabled ? textPrimary : textMuted }}>{phaseStatus}</div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </td>
                               <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
                                 {formatJobTime(job.requested_at)}
