@@ -89,6 +89,10 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const [databaseExists, setDatabaseExists] = useState(false);
   const [validateCorrect, setValidateCorrect] = useState<any>({});
   const [gameAgents, setGameAgents] = useState<any[]>([]);
+  const [phaseProgress, setPhaseProgress] = useState<Record<string, { records: number; status: string }>>({});
+  const [extractionStartTime, setExtractionStartTime] = useState<number | null>(null);
+  const [durationTick, setDurationTick] = useState(0);
+  const [hoveredPhase, setHoveredPhase] = useState<string | null>(null);
 
 
   const contentConfig = {
@@ -124,6 +128,33 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
         setGameAgents(gameAgentsList);
         setBuilds(buildRes.builds || []);
         setJobs(jobRes.jobs || []);
+
+        // Track phase-level progress from running/completed jobs
+        const newPhaseProgress: Record<string, { records: number; status: string }> = {};
+        let startTime: number | null = null;
+        (jobRes.jobs || []).forEach((job: any) => {
+          if (job.status === 'running' || job.status === 'completed' || job.status === 'failed') {
+            if (job.started_at && (!startTime || job.started_at < startTime)) {
+              startTime = job.started_at;
+            }
+            // Extract phase records from record_counts
+            const rc = job.record_counts || {};
+            if (rc.phase && typeof rc.records_count === 'number') {
+              newPhaseProgress[rc.phase] = {
+                records: rc.records_count,
+                status: rc.status,
+              };
+            }
+            // Mark completed phases
+            (job.completed_phases || []).forEach((ph: string) => {
+              if (!newPhaseProgress[ph]) {
+                newPhaseProgress[ph] = { records: 0, status: 'completed' };
+              }
+            });
+          }
+        });
+        setPhaseProgress(newPhaseProgress);
+        setExtractionStartTime(startTime);
       } catch (err) {
         console.error('Failed to load data:', err);
       }
@@ -133,6 +164,15 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
     const interval = setInterval(loadAllData, 5000);
     return () => clearInterval(interval);
   }, []);
+
+  // ── Duration timer ── update the elapsed duration display every second
+  useEffect(() => {
+    if (!extractionStartTime) return;
+    const timer = setInterval(() => {
+      setDurationTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [extractionStartTime]);
 
   const subPhaseTemplates = [
     {
@@ -222,6 +262,15 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const formatJobTime = (ts: number | undefined): string => {
     if (!ts) return '—';
     return new Date(ts * 1000).toLocaleTimeString();
+  };
+
+  const formatDuration = (seconds: number): string => {
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    return [h, m, s]
+      .map((v) => v.toString().padStart(2, '0'))
+      .join(':');
   };
 
   const recentCompletedJobs = jobs.filter(
@@ -433,11 +482,16 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
 
       {/* Phase Configuration */}
       <div style={{ marginTop: '0.5rem' }}>
-        <div style={{ padding: '0.4rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.375rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+        <div style={{ padding: '0.4rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.375rem', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
           <div style={{ fontSize: '0.7rem', color: textMuted, marginBottom: '0.2rem' }}>
             Phases to Extract
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+          {/* Phase 0 */}
+          <div
+            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', position: 'relative' }}
+            onMouseEnter={() => setHoveredPhase('phase_0_dcb')}
+            onMouseLeave={() => setHoveredPhase(null)}
+          >
             <input
               type="checkbox"
               checked={phaseConfig.phase_0_dcb ?? true}
@@ -450,13 +504,46 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
               }}
               style={{ width: '14px', height: '14px', accentColor: accentOrange }}
             />
-            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 0: DCB Parsing</span>
-            <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phases 1 & 2)</span>
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>P0</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(DCB)</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted, marginLeft: '0.5rem' }}>required for P1 & P2</span>
             {databaseExists && (
-              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_0_dcb ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_0_dcb ? ' (validated)' : ' (needs validate)'}</span>
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_0_dcb ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_0_dcb ? ' ✓ validated' : ' ⚠ needs validate'}</span>
             )}
+            {/* Hover popup */}
+            <div style={{
+              position: 'absolute',
+              top: '100%',
+              left: 0,
+              marginTop: '0.25rem',
+              padding: '0.5rem',
+              background: '#1a1a2a',
+              border: '1px solid #3a3a4a',
+              borderRadius: '0.375rem',
+              zIndex: 10,
+              fontSize: '0.65rem',
+              pointerEvents: 'none',
+              opacity: hoveredPhase === 'phase_0_dcb' ? 1 : 0,
+              transition: 'opacity 0.2s',
+              whiteSpace: 'nowrap',
+            }}>
+              {phaseProgress['phase_0_dcb'] ? (
+                <>
+                  <div style={{ marginBottom: '0.125rem' }}>P0 — DCB Parsing</div>
+                  <div>Records: {phaseProgress['phase_0_dcb'].records.toLocaleString()}</div>
+                  <div>Status: {phaseProgress['phase_0_dcb'].status}</div>
+                </>
+              ) : (
+                <div>P0 — not yet started</div>
+              )}
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+          {/* Phase 1 */}
+          <div
+            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', position: 'relative' }}
+            onMouseEnter={() => setHoveredPhase('phase_1_metadata')}
+            onMouseLeave={() => setHoveredPhase(null)}
+          >
             <input
               type="checkbox"
               checked={(phaseConfig.phase_1_metadata ?? true) && phaseConfig.phase_0_dcb !== false}
@@ -470,13 +557,46 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
               }}
               style={{ width: '14px', height: '14px', accentColor: accentOrange }}
             />
-            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 1: File Metadata</span>
-            <span style={{ fontSize: '0.6rem', color: textMuted }}>(required for Phase 2)</span>
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>P1</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(Metadata)</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted, marginLeft: '0.5rem' }}>required for P2</span>
             {databaseExists && (
-              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_1_metadata ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_1_metadata ? ' (validated)' : ' (needs validate)'}</span>
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_1_metadata ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_1_metadata ? ' ✓ validated' : ' ⚠ needs validate'}</span>
             )}
+            {/* Hover popup */}
+            <div style={{
+              position: 'absolute',
+              top: '100%',
+              left: 0,
+              marginTop: '0.25rem',
+              padding: '0.5rem',
+              background: '#1a1a2a',
+              border: '1px solid #3a3a4a',
+              borderRadius: '0.375rem',
+              zIndex: 10,
+              fontSize: '0.65rem',
+              pointerEvents: 'none',
+              opacity: hoveredPhase === 'phase_1_metadata' ? 1 : 0,
+              transition: 'opacity 0.2s',
+              whiteSpace: 'nowrap',
+            }}>
+              {phaseProgress['phase_1_metadata'] ? (
+                <>
+                  <div style={{ marginBottom: '0.125rem' }}>P1 — File Metadata</div>
+                  <div>Records: {phaseProgress['phase_1_metadata'].records.toLocaleString()}</div>
+                  <div>Status: {phaseProgress['phase_1_metadata'].status}</div>
+                </>
+              ) : (
+                <div>P1 — not yet started</div>
+              )}
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
+          {/* Phase 2 */}
+          <div
+            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', position: 'relative' }}
+            onMouseEnter={() => setHoveredPhase('phase_2_content')}
+            onMouseLeave={() => setHoveredPhase(null)}
+          >
             <input
               type="checkbox"
               checked={(phaseConfig.phase_2_content ?? false) && phaseConfig.phase_1_metadata !== false && phaseConfig.phase_0_dcb !== false}
@@ -484,11 +604,39 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
               onChange={(e) => setPhaseConfig({ ...phaseConfig, phase_2_content: e.target.checked })}
               style={{ width: '14px', height: '14px', accentColor: accentOrange }}
             />
-            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>Phase 2: Content Parsing</span>
-            <span style={{ fontSize: '0.6rem', color: textMuted }}>(XML/socpak content, slower)</span>
+            <span style={{ fontSize: '0.75rem', fontWeight: '600' }}>P2</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted }}>(Content)</span>
+            <span style={{ fontSize: '0.6rem', color: textMuted, marginLeft: '0.5rem' }}>XML/socpak, slower</span>
             {databaseExists && (
-              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_2_content ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_2_content ? ' (validated)' : ' (needs validate)'}</span>
+              <span style={{ fontSize: '0.6rem', color: validateCorrect.phase_2_content ? '#4caf50' : '#ff9800' }}>{validateCorrect.phase_2_content ? ' ✓ validated' : ' ⚠ needs validate'}</span>
             )}
+            {/* Hover popup */}
+            <div style={{
+              position: 'absolute',
+              top: '100%',
+              left: 0,
+              marginTop: '0.25rem',
+              padding: '0.5rem',
+              background: '#1a1a2a',
+              border: '1px solid #3a3a4a',
+              borderRadius: '0.375rem',
+              zIndex: 10,
+              fontSize: '0.65rem',
+              pointerEvents: 'none',
+              opacity: hoveredPhase === 'phase_2_content' ? 1 : 0,
+              transition: 'opacity 0.2s',
+              whiteSpace: 'nowrap',
+            }}>
+              {phaseProgress['phase_2_content'] ? (
+                <>
+                  <div style={{ marginBottom: '0.125rem' }}>P2 — Content Parsing</div>
+                  <div>Records: {phaseProgress['phase_2_content'].records.toLocaleString()}</div>
+                  <div>Status: {phaseProgress['phase_2_content'].status}</div>
+                </>
+              ) : (
+                <div>P2 — not yet started</div>
+              )}
+            </div>
           </div>
         </div>
         {/* Sub-Phase Selection (only when Phase 2 is enabled) */}
@@ -541,6 +689,21 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
           </div>
         )}
       </div>
+
+        {/* Extraction Duration */}
+        {extractionStartTime && (
+          <div style={{ marginTop: '0.5rem', padding: '0.5rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.5rem', fontSize: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <span style={{ fontWeight: '600', color: textPrimary }}>Duration:</span>
+              <span style={{ fontFamily: 'monospace', color: accentOrange, fontWeight: '600' }} id="extraction-duration">
+                {formatDuration(Date.now() / 1000 - extractionStartTime)}
+                {/* durationTick forces re-render every second */}
+                {durationTick > -1}
+              </span>
+              <span style={{ fontSize: '0.65rem', color: textMuted }}>(elapsed)</span>
+            </div>
+          </div>
+        )}
 
       {/* Action Row: Pause + Extract */}
       <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-end', marginTop: '0.5rem' }}>
@@ -728,8 +891,13 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                                 {job.status}
                               </span>
                             </td>
-                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
-                              {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                            <td style={{ padding: '0.2rem', fontSize: '0.65rem' }}>
+                              <div style={{ width: '60px', height: '8px', background: '#2a2a3a', borderRadius: '4px', overflow: 'hidden', position: 'relative' }}>
+                                <div style={{ width: job.progress ? job.progress + '%' : '0%', height: '100%', background: accentOrange, transition: 'width 0.3s' }} />
+                                <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: '600', color: textPrimary }}>
+                                  {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                                </div>
+                              </div>
                             </td>
                             <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
                               {formatJobTime(job.requested_at)}
@@ -835,8 +1003,13 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                         {job.status}
                       </span>
                     </td>
-                    <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
-                      {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                    <td style={{ padding: '0.2rem', fontSize: '0.65rem' }}>
+                      <div style={{ width: '60px', height: '8px', background: '#2a2a3a', borderRadius: '4px', overflow: 'hidden', position: 'relative' }}>
+                        <div style={{ width: job.progress ? job.progress + '%' : '0%', height: '100%', background: accentOrange, transition: 'width 0.3s' }} />
+                        <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: '600', color: textPrimary }}>
+                          {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                        </div>
+                      </div>
                     </td>
                     <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
                       {formatJobTime(job.completed_at)}
