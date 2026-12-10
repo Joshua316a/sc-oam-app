@@ -126,6 +126,9 @@ class GameAgent(OAMBaseAgent):
         # ── Track last known .p4k file states (for change detection) ──
         self._last_p4k_states: Dict[str, float] = {}  # filepath -> mtime
 
+        # ── Track job start times for duration computation ──
+        self._job_start_times: Dict[str, float] = {}  # job_id -> start timestamp
+
         # ── Build tracking state ──
         self.registered_builds: Dict[int, Dict[str, Any]] = {}  # build_number -> build info
         self._previous_builds: Dict[int, Dict[str, Any]] = {}   # build_number -> build info (previous cycle)
@@ -1312,9 +1315,11 @@ class GameAgent(OAMBaseAgent):
         except Exception:
             pass
         try:
+            start_time = time.time()
+            self._job_start_times[job_id] = start_time
             self._post_json(f"/agents/jobs/{job_id}/status", {
                 "status": "running",
-                "started_at": time.time(),
+                "started_at": start_time,
                 "progress": 0.0,
                 "current_phase": "Starting extraction",
                 "files_processed": 0,
@@ -1341,10 +1346,27 @@ class GameAgent(OAMBaseAgent):
                 extra={"agent_id": self.agent_id, "environment": environment},
             )
             try:
+                start_time = self._job_start_times.pop(job_id, time.time())
+                duration = time.time() - start_time
                 self._post_json(f"/agents/jobs/{job_id}/status", {
                     "status": "failed",
                     "completed_at": time.time(),
                     "error_message": f"Environment path not found: {environment}",
+                    "diagnostic_report": {
+                        "duration_seconds": duration,
+                        "summary": {
+                            "likely_cause": f"Environment path not found: {environment}",
+                            "backend_reachable": True,
+                            "database_registered": False,
+                            "database_enabled": False,
+                            "database_loaded": False,
+                            "phase_progress": {
+                                "completed_phases": [],
+                                "current_phase": None,
+                                "progress_percent": 0.0,
+                            },
+                        },
+                    },
                 })
             except Exception:
                 pass
@@ -1377,10 +1399,27 @@ class GameAgent(OAMBaseAgent):
                     },
                 )
                 try:
+                    start_time = self._job_start_times.pop(job_id, time.time())
+                    duration = time.time() - start_time
                     self._post_json(f"/agents/jobs/{job_id}/status", {
                         "status": "failed",
                         "completed_at": time.time(),
                         "error_message": f"Extraction lock held by {lock_resp.get('held_by', 'unknown')}",
+                        "diagnostic_report": {
+                            "duration_seconds": duration,
+                            "summary": {
+                                "likely_cause": f"Extraction lock held by {lock_resp.get('held_by', 'unknown')}",
+                                "backend_reachable": True,
+                                "database_registered": False,
+                                "database_enabled": False,
+                                "database_loaded": False,
+                                "phase_progress": {
+                                    "completed_phases": [],
+                                    "current_phase": None,
+                                    "progress_percent": 0.0,
+                                },
+                            },
+                        },
                     })
                 except Exception:
                     pass
@@ -1545,6 +1584,8 @@ class GameAgent(OAMBaseAgent):
                 )
 
                 try:
+                    start_time = self._job_start_times.pop(job_id, time.time())
+                    duration = time.time() - start_time
                     self._post_json(f"/agents/jobs/{job_id}/status", {
                         "status": "completed",
                         "completed_at": time.time(),
@@ -1555,6 +1596,21 @@ class GameAgent(OAMBaseAgent):
                         "databases_created": db_paths,
                         "record_counts": {"raw": total_metadata},
                         "completed_phases": result.get("completed_phases", []),
+                        "diagnostic_report": {
+                            "duration_seconds": duration,
+                            "summary": {
+                                "likely_cause": "Extraction completed successfully",
+                                "backend_reachable": True,
+                                "database_registered": True,
+                                "database_enabled": True,
+                                "database_loaded": True,
+                                "phase_progress": {
+                                    "completed_phases": result.get("completed_phases", []),
+                                    "current_phase": "completed",
+                                    "progress_percent": 100.0,
+                                },
+                            },
+                        },
                     })
                 except Exception as exc:
                     self.logger.warning(
@@ -1578,10 +1634,27 @@ class GameAgent(OAMBaseAgent):
                     },
                 )
                 try:
+                    start_time = self._job_start_times.pop(job_id, time.time())
+                    duration = time.time() - start_time
                     self._post_json(f"/agents/jobs/{job_id}/status", {
                         "status": "failed",
                         "completed_at": time.time(),
                         "error_message": result.get("message", "unknown error"),
+                        "diagnostic_report": {
+                            "duration_seconds": duration,
+                            "summary": {
+                                "likely_cause": result.get("message", "unknown error"),
+                                "backend_reachable": True,
+                                "database_registered": False,
+                                "database_enabled": False,
+                                "database_loaded": False,
+                                "phase_progress": {
+                                    "completed_phases": result.get("completed_phases", []),
+                                    "current_phase": result.get("current_phase"),
+                                    "progress_percent": 0.0,
+                                },
+                            },
+                        },
                     })
                 except Exception:
                     pass
@@ -1604,10 +1677,27 @@ class GameAgent(OAMBaseAgent):
                 },
             )
             try:
+                start_time = self._job_start_times.pop(job_id, time.time())
+                duration = time.time() - start_time
                 self._post_json(f"/agents/jobs/{job_id}/status", {
                     "status": "failed",
                     "completed_at": time.time(),
                     "error_message": str(exc),
+                    "diagnostic_report": {
+                        "duration_seconds": duration,
+                        "summary": {
+                            "likely_cause": str(exc),
+                            "backend_reachable": True,
+                            "database_registered": False,
+                            "database_enabled": False,
+                            "database_loaded": False,
+                            "phase_progress": {
+                                "completed_phases": [],
+                                "current_phase": None,
+                                "progress_percent": 0.0,
+                            },
+                        },
+                    },
                 })
             except Exception:
                 pass

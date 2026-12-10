@@ -91,6 +91,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const [gameAgents, setGameAgents] = useState<any[]>([]);
   const [phaseProgress, setPhaseProgress] = useState<Record<string, { records: number; status: string }>>({});
   const [extractionStartTime, setExtractionStartTime] = useState<number | null>(null);
+  const [savedDurationSeconds, setSavedDurationSeconds] = useState(0);
   const [durationTick, setDurationTick] = useState(0);
   const [hoveredPhase, setHoveredPhase] = useState<string | null>(null);
   const [expandedJob, setExpandedJob] = useState<string | null>(null);
@@ -133,30 +134,45 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
 
         // Track phase-level progress from running/completed jobs
         const newPhaseProgress: Record<string, { records: number; status: string }> = {};
-        let startTime: number | null = null;
+        let runningStartTime: number | null = null;
+        let accumulatedSeconds = 0;
         (jobRes.jobs || []).forEach((job: any) => {
-          if (job.status === 'running' || job.status === 'completed' || job.status === 'failed') {
-            if (job.started_at && (!startTime || job.started_at < startTime)) {
-              startTime = job.started_at;
+          const rc = job.record_counts || {};
+          if (rc.phase && typeof rc.records_count === 'number') {
+            newPhaseProgress[rc.phase] = {
+              records: rc.records_count,
+              status: rc.status,
+            };
+          }
+          // Mark completed phases
+          (job.completed_phases || []).forEach((ph: string) => {
+            if (!newPhaseProgress[ph]) {
+              newPhaseProgress[ph] = { records: 0, status: 'completed' };
             }
-            // Extract phase records from record_counts
-            const rc = job.record_counts || {};
-            if (rc.phase && typeof rc.records_count === 'number') {
-              newPhaseProgress[rc.phase] = {
-                records: rc.records_count,
-                status: rc.status,
-              };
+          });
+
+          // Duration tracking
+          if (job.status === 'running') {
+            if (job.started_at && (!runningStartTime || job.started_at < runningStartTime)) {
+              runningStartTime = job.started_at;
             }
-            // Mark completed phases
-            (job.completed_phases || []).forEach((ph: string) => {
-              if (!newPhaseProgress[ph]) {
-                newPhaseProgress[ph] = { records: 0, status: 'completed' };
-              }
-            });
+          } else if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+            // Accumulate duration from finished jobs (use diagnostic_report if available, else compute)
+            let jobSeconds = 0;
+            if (job.diagnostic_report && typeof job.diagnostic_report === 'object') {
+              const dr = job.diagnostic_report as any;
+              if (dr.duration_seconds != null) jobSeconds = dr.duration_seconds;
+              else if (dr.checks?.job_record?.age_seconds != null) jobSeconds = dr.checks.job_record.age_seconds;
+            }
+            if (!jobSeconds && job.started_at && job.completed_at) {
+              jobSeconds = job.completed_at - job.started_at;
+            }
+            accumulatedSeconds += Math.max(0, jobSeconds);
           }
         });
         setPhaseProgress(newPhaseProgress);
-        setExtractionStartTime(startTime);
+        setExtractionStartTime(runningStartTime);
+        setSavedDurationSeconds(accumulatedSeconds);
       } catch (err) {
         console.error('Failed to load data:', err);
       }
@@ -312,6 +328,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       setValidateCorrect(result.validate_correct || {});
       // Start duration counter from 00:00:00 immediately
       setExtractionStartTime(Date.now() / 1000);
+      setSavedDurationSeconds(0);
       setDurationTick(0);
       try {
         const jobRes = await listExtractionJobs();
@@ -696,19 +713,21 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       </div>
 
         {/* Extraction Duration */}
-        {extractionStartTime && (
-          <div style={{ marginTop: '0.5rem', padding: '0.5rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.5rem', fontSize: '0.75rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <span style={{ fontWeight: '600', color: textPrimary }}>Duration:</span>
-              <span style={{ fontFamily: 'monospace', color: accentOrange, fontWeight: '600' }} id="extraction-duration">
-                {formatDuration(Date.now() / 1000 - extractionStartTime)}
-                {/* durationTick forces re-render every second */}
-                {durationTick > -1}
-              </span>
-              <span style={{ fontSize: '0.65rem', color: textMuted }}>(elapsed)</span>
-            </div>
+        <div style={{ marginTop: '0.5rem', padding: '0.5rem', background: panelBg, border: '1px solid #2a2a3a', borderRadius: '0.5rem', fontSize: '0.75rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span style={{ fontWeight: '600', color: textPrimary }}>Duration:</span>
+            <span style={{ fontFamily: 'monospace', color: accentOrange, fontWeight: '600' }} id="extraction-duration">
+              {extractionStartTime
+                ? formatDuration(savedDurationSeconds + (Date.now() / 1000 - extractionStartTime))
+                : '00:00:00'}
+              {/* durationTick forces re-render every second */}
+              {durationTick > -1}
+            </span>
+            <span style={{ fontSize: '0.65rem', color: textMuted }}>
+              {extractionStartTime ? '(elapsed)' : '(idle)'}
+            </span>
           </div>
-        )}
+        </div>
 
       {/* Action Row: Pause + Extract */}
       <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-end', marginTop: '0.5rem' }}>
