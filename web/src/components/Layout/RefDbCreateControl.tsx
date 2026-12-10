@@ -982,7 +982,7 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                                       <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem', minWidth: '120px' }}>
                                         <span style={{ fontSize: '0.6rem', color: textMuted }}>{key}</span>
                                         <span style={{ fontSize: '0.7rem', color: textPrimary, fontFamily: 'monospace' }}>
-                                          {typeof value === 'number' ? value.toLocaleString() : value}
+                                          {typeof value === 'number' ? value.toLocaleString() : typeof value === 'object' ? JSON.stringify(value) : String(value)}
                                         </span>
                                       </div>
                                     ))}
