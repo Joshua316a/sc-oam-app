@@ -879,19 +879,23 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                       <tr style={{ textAlign: 'left', borderBottom: '1px solid #1a1a2a' }}>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Job ID</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Environment</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Release</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Build</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Status</th>
-                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '100px' }}>Progress</th>
-                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '110px' }}>Phases</th>
-                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Time</th>
-                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500' }}>Records</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '90px' }}>Progress</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '95px' }}>Start Time</th>
+                        <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '95px' }}>Duration</th>
                         <th style={{ padding: '0.4rem', color: textMuted, fontWeight: '500', width: '120px' }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       {agentGroup.jobs.map((job: any) => {
-                        const totalRecords = (Object.values(job.record_counts || {}) as number[]).reduce((a: number, b: number) => a + b, 0);
                         const isExpanded = expandedJob === job.job_id;
+                        const releaseStr = job.build_release ?? '—';
+                        const jobStartTime = job.started_at ? formatJobTime(job.started_at) : '—';
+                        const jobDuration = job.started_at
+                          ? formatDuration((job.completed_at || Date.now() / 1000) - job.started_at)
+                          : '00:00:00';
                         return (
                           <>
                             <tr
@@ -902,7 +906,8 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                                 {job.job_id.replace('extract-', '')}
                               </td>
                               <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
-                              <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
+                              <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>{releaseStr}</td>
+                              <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>{job.build_number ?? 'auto'}</td>
                               <td style={{ padding: '0.4rem' }}>
                                 <span
                                   style={{
@@ -995,7 +1000,9 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                                 {formatJobTime(job.requested_at)}
                               </td>
                               <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
-                                {totalRecords}
+                                {(job.record_counts && Object.values(job.record_counts).length > 0
+                                  ? Object.values(job.record_counts as Record<string, number>).reduce((a: number, b: number) => a + b, 0).toLocaleString()
+                                  : '—')}
                               </td>
                               <td style={{ padding: '0.4rem', display: 'flex', gap: '0.2rem', justifyContent: 'center' }}>
                                 <button
