@@ -172,6 +172,7 @@ export interface ExtractionJobInfo {
   };
   validate_correct?: Record<string, boolean>;
   database_exists?: boolean;
+  diagnostic_report?: any;
 }
 
 export interface ExtractionJobList {

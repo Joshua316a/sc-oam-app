@@ -35,6 +35,8 @@ interface ExtractionJobInfo {
       record_types?: string[];
     }>;
   };
+  validate_correct?: Record<string, boolean>;
+  diagnostic_report?: any;
 }
 
 interface JobHistoryControlProps {
@@ -110,6 +112,7 @@ function JobHistoryControl({ isDarkTheme = true }: JobHistoryControlProps) {
   const [loading, setLoading] = useState(false);
   const [jobTypeFilter, setJobTypeFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [diagnosticExpanded, setDiagnosticExpanded] = useState<string | null>(null);
 
   useEffect(() => {
     fetchJobs();
@@ -311,6 +314,130 @@ function JobHistoryControl({ isDarkTheme = true }: JobHistoryControlProps) {
                     }}
                   >
                     Error: {job.error_message}
+                  </div>
+                )}
+                {job.status === 'failed' && job.diagnostic_report && (
+                  <div
+                    style={{
+                      gridColumn: '1 / -1',
+                      marginTop: '0.25rem',
+                      border: '1px solid #3a3a4a',
+                      borderRadius: '0.25rem',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        background: colors.panel,
+                        padding: '0.35rem 0.5rem',
+                        fontSize: '0.7rem',
+                        fontWeight: '600',
+                        color: colors.textPrimary,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                      onClick={() => {
+                        setDiagnosticExpanded((prev) =>
+                          prev !== job.job_id ? job.job_id : null
+                        );
+                      }}
+                    >
+                      <span>🔍 Diagnostic Report</span>
+                      <span style={{ fontSize: '0.6rem', opacity: 0.7 }}>
+                        {diagnosticExpanded === job.job_id ? '▲' : '▼'}
+                      </span>
+                    </div>
+                    {diagnosticExpanded === job.job_id && (
+                      <div style={{ padding: '0.5rem', fontSize: '0.65rem' }}>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Summary:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {job.diagnostic_report?.summary?.likely_cause || 'N/A'}
+                          </span>
+                        </div>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Backend reachable:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {String(
+                              job.diagnostic_report?.summary?.backend_reachable
+                            )}
+                          </span>
+                        </div>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Database registered:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {String(
+                              job.diagnostic_report?.summary?.database_registered
+                            )}
+                          </span>
+                        </div>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Database enabled:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {String(
+                              job.diagnostic_report?.summary?.database_enabled
+                            )}
+                          </span>
+                        </div>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Job age:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {Math.round(
+                              job.diagnostic_report?.checks?.job_record?.age_seconds ||
+                                0
+                            )}s
+                          </span>
+                        </div>
+                        <div style={{ marginBottom: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Completed phases:
+                          </span>
+                          <span style={{ color: colors.textPrimary }}>
+                            {job.diagnostic_report?.checks?.job_record?.completed_phases
+                              ?.join(', ') || 'none'}
+                          </span>
+                        </div>
+                        <div style={{ marginTop: '0.25rem' }}>
+                          <span style={{ fontWeight: '600', color: colors.textMuted }}>
+                            Recent errors:
+                          </span>
+                          {job.diagnostic_report?.checks?.recent_errors?.entries?.length > 0 ? (
+                            <ul
+                              style={{
+                                margin: '0.25rem 0',
+                                paddingLeft: '1rem',
+                                fontSize: '0.6rem',
+                                color: colors.textMuted,
+                              }}
+                            >
+                              {job.diagnostic_report.checks.recent_errors.entries.map(
+                                (e: any, i: number) => (
+                                  <li key={i}>
+                                    {e?.error || e?.status || JSON.stringify(e).slice(0, 100)}
+                                  </li>
+                                )
+                              )}
+                            </ul>
+                          ) : (
+                            <span style={{ fontSize: '0.6rem', color: colors.textMuted }}>
+                              No recent errors
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
