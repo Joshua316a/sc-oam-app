@@ -213,6 +213,39 @@ export function RefDbPhaseStatusControl({ isDarkTheme = true }: RefDbPhaseStatus
           <div style={{ fontSize: '0.65rem', color: TEXT_MUTED, marginBottom: '0.375rem' }}>
             Extraction Phases ({dbPhaseStatus.length})
           </div>
+          {dbPhaseStatus.length > 0 && db.database_name === selectedDb && (
+            <div style={{ marginBottom: '0.5rem', padding: '0.4rem', background: colors.panel, borderRadius: '0.375rem', fontSize: '0.65rem' }}>
+              <div style={{ display: 'flex', gap: '1rem', marginBottom: '0.25rem' }}>
+                <div>
+                  <span style={{ color: colors.textMuted, fontSize: '0.6rem' }}>Completed</span>
+                  <div style={{ color: colors.success, fontWeight: '600' }}>
+                    {dbPhaseStatus.filter((p) => p.status === 'completed').length}
+                  </div>
+                </div>
+                <div>
+                  <span style={{ color: colors.textMuted, fontSize: '0.6rem' }}>Failed</span>
+                  <div style={{ color: colors.error, fontWeight: '600' }}>
+                    {dbPhaseStatus.filter((p) => p.status === 'error' || p.status === 'failed').length}
+                  </div>
+                </div>
+                <div>
+                  <span style={{ color: colors.textMuted, fontSize: '0.6rem' }}>Total Records</span>
+                  <div style={{ color: colors.textPrimary, fontWeight: '600' }}>
+                    {dbPhaseStatus.reduce((sum, p) => sum + (p.records_count || 0), 0).toLocaleString()}
+                  </div>
+                </div>
+                <div>
+                  <span style={{ color: colors.textMuted, fontSize: '0.6rem' }}>Total Duration</span>
+                  <div style={{ color: colors.textPrimary, fontWeight: '600' }}>
+                    {dbPhaseStatus.reduce((sum, p) => {
+                      if (p.started_at && p.completed_at) return sum + (p.completed_at - p.started_at);
+                      return sum;
+                    }, 0).toFixed(1)}s
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {phaseLoading && db.database_name === selectedDb && (
             <div style={{ color: TEXT_MUTED, fontSize: '0.7rem', padding: '1rem' }}>
@@ -291,6 +324,20 @@ export function RefDbPhaseStatusControl({ isDarkTheme = true }: RefDbPhaseStatus
                     <div style={{ fontSize: '0.65rem', color: TEXT_MUTED }}>
                       {phase.records_count ? `Records: ${phase.records_count.toLocaleString()}` : 'Records: —'}
                     </div>
+                    {phase.details && (
+                      <div style={{ marginTop: '0.25rem', fontSize: '0.6rem', color: colors.textMuted }}>
+                        {Object.entries(phase.details as Record<string, any>).map(([key, value]) => {
+                          if (key === 'phase' || key === 'phase_name' || key === 'description' || key === 'records_count') return null;
+                          const displayValue = Array.isArray(value) ? value.join(', ') : String(value);
+                          return (
+                            <div key={key} style={{ marginBottom: '0.125rem' }}>
+                              <span style={{ fontWeight: '600', color: TEXT_MUTED }}>{key}:</span>
+                              <span style={{ color: TEXT_PRIMARY, marginLeft: '0.25rem' }}>{displayValue}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
