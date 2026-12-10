@@ -81,7 +81,7 @@ def _save_state(state_path: Path, state: Dict) -> None:
 def parse_p4k_archive_streaming(
     filepath: Path,
     db_session_factory: Optional[callable] = None,
-    commit_every: int = 1000,
+    commit_every: int = 10000,
     record_progress_callback: Optional[callable] = None,
     postgres_sync_callback: Optional[callable] = None,
     post_commit_callback: Optional[callable] = None,
