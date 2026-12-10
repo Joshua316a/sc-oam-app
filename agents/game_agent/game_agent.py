@@ -236,8 +236,156 @@ class GameAgent(OAMBaseAgent):
             self.logger.warning("Failed to cleanup stale locks: %s", exc)
         return cleaned
 
+    def _run_diagnostics(self, job: ExtractionJob) -> Dict[str, Any]:
+        """Run self-diagnostics on a failing extraction job.
+
+        Checks the state of the job across all components:
+        - Job record in PostgreSQL (status, progress, phase, error)
+        - ExtractionDatabase registration in PostgreSQL
+        - Agent heartbeat with Core backend
+        - Backend API health
+        - Recent error logs for this job_id
+
+        Returns a structured diagnostic report dict.
+        """
+        import time as _time
+        report: Dict[str, Any] = {
+            "job_id": job.job_id,
+            "diagnosed_at": _time.time(),
+            "checks": {},
+        }
+
+        # ── 1. Job record state ──
+        job_check = {
+            "status": job.status,
+            "progress": job.progress,
+            "current_phase": job.current_phase,
+            "error_message": job.error_message,
+            "completed_phases": (
+                json.loads(job.completed_phases) if job.completed_phases else []
+            ),
+            "phase_config": (
+                json.loads(job.phase_config) if job.phase_config else {}
+            ),
+            "started_at": job.started_at,
+            "completed_at": job.completed_at,
+            "requested_at": job.requested_at,
+            "files_processed": job.files_processed,
+            "total_files": job.total_files,
+            "record_counts": (
+                json.loads(job.record_counts) if job.record_counts else {}
+            ),
+            "age_seconds": _time.time() - (job.started_at or _time.time()),
+        }
+        report["checks"]["job_record"] = job_check
+
+        # ── 2. Database registration state ──
+        db_check: Dict[str, Any] = {"found": False}
+        try:
+            db = SessionLocal()
+            try:
+                from api.models.extraction_database import ExtractionDatabase
+                db_row = (
+                    db.query(ExtractionDatabase)
+                    .filter(ExtractionDatabase.job_id == job.job_id)
+                    .first()
+                )
+                if db_row:
+                    db_check = {
+                        "found": True,
+                        "database_name": db_row.database_name,
+                        "database_tag": db_row.database_tag,
+                        "environment": db_row.environment,
+                        "enabled": db_row.enabled,
+                        "loaded_at": db_row.loaded_at,
+                        "record_counts": db_row.record_counts or {},
+                        "phase_status": db_row.phase_status or [],
+                        "extracted_at": db_row.extracted_at,
+                    }
+            finally:
+                db.close()
+        except Exception as exc:
+            db_check = {"found": False, "error": str(exc)}
+        report["checks"]["database_registration"] = db_check
+
+        # ── 3. Agent heartbeat with Core ──
+        heartbeat_check: Dict[str, Any] = {"reachable": False}
+        try:
+            core_url = os.environ.get(
+                "OAM_CORE_BACKEND_URL", "http://backend:8000/api"
+            )
+            host_url = core_url.replace("backend:8000", "localhost:8000").replace(
+                "backend:8001", "localhost:8001"
+            ).replace("backend:8002", "localhost:8002")
+            req = Request(f"{host_url}/health")
+            with urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    heartbeat_check = {
+                        "reachable": True,
+                        "status": "ok",
+                        "url": host_url,
+                    }
+        except Exception as exc:
+            heartbeat_check = {"reachable": False, "error": str(exc)}
+        report["checks"]["backend_health"] = heartbeat_check
+
+        # ── 4. Agent heartbeat status ──
+        agent_check: Dict[str, Any] = {
+            "agent_id": self.agent_id,
+            "last_heartbeat": self.last_heartbeat,
+            "heartbeat_age_seconds": (
+                _time.time() - self.last_heartbeat
+                if self.last_heartbeat
+                else None
+            ),
+        }
+        report["checks"]["agent"] = agent_check
+
+        # ── 5. Recent error logs for this job ──
+        logs_check: Dict[str, Any] = {"entries": []}
+        try:
+            recent_errors = read_logs(
+                log_type="errors",
+                limit=50,
+            )
+            job_errors = [
+                e
+                for e in recent_errors
+                if job.job_id in str(e.get("details", ""))
+                or job.job_id in str(e.get("agent_id", ""))
+            ]
+            logs_check = {
+                "entries": job_errors[:10],
+                "total_error_entries": len(recent_errors),
+            }
+        except Exception as exc:
+            logs_check = {"entries": [], "error": str(exc)}
+        report["checks"]["recent_errors"] = logs_check
+
+        # ── 6. Summary ──
+        report["summary"] = {
+            "likely_cause": report["checks"]["job_record"]["error_message"]
+            or "Unknown",
+            "backend_reachable": heartbeat_check.get("reachable", False),
+            "database_registered": db_check.get("found", False),
+            "database_enabled": db_check.get("enabled", False),
+            "database_loaded": bool(db_check.get("loaded_at")),
+            "phase_progress": {
+                "completed_phases": job_check["completed_phases"],
+                "current_phase": job_check["current_phase"],
+                "progress_percent": job_check["progress"],
+            },
+        }
+
+        return report
+
     def _check_stale_jobs(self, stale_seconds: int = 3600) -> int:
         """Fail 'running' jobs that haven't reported progress in stale_seconds.
+
+        Before marking a job as failed, runs self-diagnostics to capture
+        the state of the job across all components (frontend, backend, DB,
+        Game Agent). The diagnostic report is stored on the job record for
+        debugging in the Job History UI.
 
         Safety net between restarts: if a job has been 'running' for more than
         stale_seconds (default 1 hour) with no progress update, mark it as
@@ -260,17 +408,25 @@ class GameAgent(OAMBaseAgent):
                     .all()
                 )
                 for job in stale:
+                    # Run self-diagnostics before marking as failed
+                    diagnostic = self._run_diagnostics(job)
+                    diagnostic_json = json.dumps(diagnostic)
+
                     self.logger.warning(
-                        "Failing stale job %s (status=running, started=%.1f, age=%.1fs)",
+                        "Failing stale job %s (status=running, started=%.1f, age=%.1fs). "
+                        "Diagnostic report: %s",
                         job.job_id,
                         job.started_at or 0,
                         now - (job.started_at or now),
+                        diagnostic_json[:200],
                     )
                     job.status = "failed"
                     job.completed_at = now
                     job.error_message = (
-                        f"Job stalled for {stale_seconds}s with no progress update"
+                        f"Job stalled for {stale_seconds}s with no progress update. "
+                        f"Diagnostic report stored on job record."
                     )
+                    job.diagnostic_report = diagnostic_json
                     failed += 1
                 if failed:
                     db.commit()

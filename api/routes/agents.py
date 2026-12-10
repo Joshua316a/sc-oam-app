@@ -2706,6 +2706,8 @@ async def update_extraction_job_status(
             job.total_files = int(payload["total_files"])
         if "completed_phases" in payload:
             job.completed_phases = json.dumps(payload["completed_phases"])
+        if "diagnostic_report" in payload:
+            job.diagnostic_report = json.dumps(payload["diagnostic_report"])
 
         db.commit()
         db.refresh(job)

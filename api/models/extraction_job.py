@@ -37,6 +37,7 @@ class ExtractionJob(BaseTimeStamped, Base):
     completed_phases = Column(String, nullable=True)  # JSON string of list of completed phase names: ["phase_0_dcb", "phase_1_metadata"]
     content_filter = Column(String, nullable=True)  # JSON string of content filter dict for Phase 2 cherry-picking
     validate_correct = Column(String, nullable=True)  # JSON string of {phase: True/False} for validate/correct mode
+    diagnostic_report = Column(String, nullable=True)  # JSON string of diagnostic report for failed jobs
 
     def to_dict(self) -> dict:
         import json
@@ -64,4 +65,5 @@ class ExtractionJob(BaseTimeStamped, Base):
             "completed_phases": json.loads(self.completed_phases) if self.completed_phases else [],
             "content_filter": json.loads(self.content_filter) if self.content_filter else {},
             "validate_correct": json.loads(self.validate_correct) if self.validate_correct else {},
+            "diagnostic_report": json.loads(self.diagnostic_report) if self.diagnostic_report else None,
         }
