@@ -93,6 +93,8 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
   const [extractionStartTime, setExtractionStartTime] = useState<number | null>(null);
   const [durationTick, setDurationTick] = useState(0);
   const [hoveredPhase, setHoveredPhase] = useState<string | null>(null);
+  const [expandedJob, setExpandedJob] = useState<string | null>(null);
+  const [isExpanding, setIsExpanding] = useState(false);
 
 
   const contentConfig = {
@@ -308,6 +310,9 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
       setSelectedBuild(null);
       setDatabaseExists(result.database_exists || false);
       setValidateCorrect(result.validate_correct || {});
+      // Start duration counter from 00:00:00 immediately
+      setExtractionStartTime(Date.now() / 1000);
+      setDurationTick(0);
       try {
         const jobRes = await listExtractionJobs();
         setJobs(jobRes.jobs || []);
@@ -866,84 +871,156 @@ export function RefDbCreateControl({ isDarkTheme = true }: RefDbCreateControlPro
                     <tbody>
                       {agentGroup.jobs.map((job: any) => {
                         const totalRecords = (Object.values(job.record_counts || {}) as number[]).reduce((a: number, b: number) => a + b, 0);
+                        const isExpanded = expandedJob === job.job_id;
                         return (
-                          <tr
-                            key={job.job_id}
-                            style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
-                          >
-                            <td style={{ padding: '0.4rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.65rem' }}>
-                              {job.job_id.replace('extract-', '')}
-                            </td>
-                            <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
-                            <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
-                            <td style={{ padding: '0.4rem' }}>
-                              <span
-                                style={{
-                                  display: 'inline-block',
-                                  padding: '0.1rem 0.4rem',
-                                  borderRadius: '0.2rem',
-                                  fontSize: '0.6rem',
-                                  background: jobStatusColor(job.status) + '22',
-                                  color: jobStatusColor(job.status),
-                                  border: '1px solid ' + jobStatusColor(job.status) + '55',
-                                }}
-                              >
-                                {job.status}
-                              </span>
-                            </td>
-                            <td style={{ padding: '0.2rem', fontSize: '0.65rem' }}>
-                              <div style={{ width: '60px', height: '8px', background: '#2a2a3a', borderRadius: '4px', overflow: 'hidden', position: 'relative' }}>
-                                <div style={{ width: job.progress ? job.progress + '%' : '0%', height: '100%', background: accentOrange, transition: 'width 0.3s' }} />
-                                <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: '600', color: textPrimary }}>
-                                  {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                          <>
+                            <tr
+                              key={job.job_id}
+                              style={{ borderBottom: '1px solid #1a1a2a', background: job.status === 'running' ? panelBg + '22' : 'transparent' }}
+                            >
+                              <td style={{ padding: '0.4rem', color: textPrimary, fontFamily: 'monospace', fontSize: '0.65rem' }}>
+                                {job.job_id.replace('extract-', '')}
+                              </td>
+                              <td style={{ padding: '0.4rem', color: textPrimary }}>{job.environment}</td>
+                              <td style={{ padding: '0.4rem', color: textMuted }}>{job.build_number ?? 'auto'}</td>
+                              <td style={{ padding: '0.4rem' }}>
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '0.1rem 0.4rem',
+                                    borderRadius: '0.2rem',
+                                    fontSize: '0.6rem',
+                                    background: jobStatusColor(job.status) + '22',
+                                    color: jobStatusColor(job.status),
+                                    border: '1px solid ' + jobStatusColor(job.status) + '55',
+                                  }}
+                                >
+                                  {job.status}
+                                </span>
+                              </td>
+                              <td style={{ padding: '0.2rem', fontSize: '0.65rem' }}>
+                                <div style={{ width: '60px', height: '8px', background: '#2a2a3a', borderRadius: '4px', overflow: 'hidden', position: 'relative' }}>
+                                  <div style={{ width: job.progress ? job.progress + '%' : '0%', height: '100%', background: accentOrange, transition: 'width 0.3s' }} />
+                                  <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: '600', color: textPrimary }}>
+                                    {job.progress !== undefined ? job.progress.toFixed(0) + '%' : '—'}
+                                  </div>
                                 </div>
-                              </div>
-                            </td>
-                            <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
-                              {formatJobTime(job.requested_at)}
-                            </td>
-                            <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
-                              {totalRecords}
-                            </td>
-                            <td style={{ padding: '0.4rem', display: 'flex', gap: '0.2rem', justifyContent: 'center' }}>
-                              {(job.status === 'pending' || job.status === 'running') && (
+                              </td>
+                              <td style={{ padding: '0.4rem', color: textMuted, fontSize: '0.65rem' }}>
+                                {formatJobTime(job.requested_at)}
+                              </td>
+                              <td style={{ padding: '0.4rem', color: textPrimary, fontSize: '0.65rem' }}>
+                                {totalRecords}
+                              </td>
+                              <td style={{ padding: '0.4rem', display: 'flex', gap: '0.2rem', justifyContent: 'center' }}>
                                 <button
-                                  onClick={() => handleCancelJob(job.job_id, job.agent_id)}
-                                  disabled={cancellingJobs.has(job.job_id)}
+                                  onClick={() => setExpandedJob(isExpanded ? null : job.job_id)}
+                                  disabled={isExpanding}
                                   style={{
-                                    padding: '0.15rem 0.4rem',
+                                    padding: '0.1rem 0.3rem',
                                     fontSize: '0.6rem',
-                                    background: cancellingJobs.has(job.job_id) ? '#555' : '#d32f2f',
-                                    color: '#fff',
-                                    border: 'none',
-                                    borderRadius: '0.25rem',
-                                    cursor: cancellingJobs.has(job.job_id) ? 'not-allowed' : 'pointer',
+                                    background: '#2a2a3a',
+                                    color: textPrimary,
+                                    border: '1px solid #3a3a4a',
+                                    borderRadius: '0.2rem',
+                                    cursor: 'pointer',
                                   }}
+                                  title={isExpanded ? 'Collapse details' : 'Expand details'}
+                                >
+                                  {isExpanded ? '▼' : '▶'}
+                                </button>
+                                {(job.status === 'pending' || job.status === 'running') && (
+                                  <button
+                                    onClick={() => handleCancelJob(job.job_id, job.agent_id)}
+                                    disabled={cancellingJobs.has(job.job_id)}
+                                    style={{
+                                      padding: '0.15rem 0.4rem',
+                                      fontSize: '0.6rem',
+                                      background: cancellingJobs.has(job.job_id) ? '#555' : '#d32f2f',
+                                      color: '#fff',
+                                      border: 'none',
+                                      borderRadius: '0.25rem',
+                                      cursor: cancellingJobs.has(job.job_id) ? 'not-allowed' : 'pointer',
+                                    }}
                                     title="Cancel job"
-                                >
-                                  {cancellingJobs.has(job.job_id) ? 'Cancelling…' : 'Cancel'}
-                                </button>
-                              )}
-                              {job.status === 'running' && (
-                                <button
-                                  onClick={() => handlePauseJob(job.agent_id)}
-                                  disabled={pausingJobs.has(job.agent_id)}
-                                  style={{
-                                    padding: '0.15rem 0.4rem',
-                                    fontSize: '0.6rem',
-                                    background: pausingJobs.has(job.agent_id) ? '#555' : '#f57c00',
-                                    color: '#fff',
-                                    border: 'none',
-                                    borderRadius: '0.25rem',
-                                    cursor: pausingJobs.has(job.agent_id) ? 'not-allowed' : 'pointer',
-                                  }}
+                                  >
+                                    {cancellingJobs.has(job.job_id) ? 'Cancelling…' : 'Cancel'}
+                                  </button>
+                                )}
+                                {job.status === 'running' && (
+                                  <button
+                                    onClick={() => handlePauseJob(job.agent_id)}
+                                    disabled={pausingJobs.has(job.agent_id)}
+                                    style={{
+                                      padding: '0.15rem 0.4rem',
+                                      fontSize: '0.6rem',
+                                      background: pausingJobs.has(job.agent_id) ? '#555' : '#f57c00',
+                                      color: '#fff',
+                                      border: 'none',
+                                      borderRadius: '0.25rem',
+                                      cursor: pausingJobs.has(job.agent_id) ? 'not-allowed' : 'pointer',
+                                    }}
                                     title="Pause extraction"
-                                >
-                                  {pausingJobs.has(job.agent_id) ? 'Pausing…' : 'Pause'}
-                                </button>
-                              )}
-                            </td>
-                          </tr>
+                                  >
+                                    {pausingJobs.has(job.agent_id) ? 'Pausing…' : 'Pause'}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                            {/* Expandable details row */}
+                            {isExpanded && (
+                              <tr
+                                key={job.job_id + '-details'}
+                                style={{ borderBottom: '1px solid #1a1a2a', background: '#16161e' }}
+                              >
+                                <td colSpan={8} style={{ padding: '0.4rem' }}>
+                                  <div style={{ fontSize: '0.65rem', color: textMuted, marginBottom: '0.25rem' }}>
+                                    <span style={{ fontWeight: '600', color: textPrimary }}>Phase Details:</span>
+                                  </div>
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
+                                    {Object.entries(job.record_counts || {}).map(([key, value]: [string, any]) => (
+                                      <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem', minWidth: '120px' }}>
+                                        <span style={{ fontSize: '0.6rem', color: textMuted }}>{key}</span>
+                                        <span style={{ fontSize: '0.7rem', color: textPrimary, fontFamily: 'monospace' }}>
+                                          {typeof value === 'number' ? value.toLocaleString() : value}
+                                        </span>
+                                      </div>
+                                    ))}
+                                    {(job.completed_phases || []).length > 0 && (
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem', minWidth: '140px' }}>
+                                        <span style={{ fontSize: '0.6rem', color: textMuted }}>Completed Phases</span>
+                                        <span style={{ fontSize: '0.7rem', color: '#4caf50', fontFamily: 'monospace' }}>
+                                          {(job.completed_phases as string[]).join(', ')}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem', minWidth: '100px' }}>
+                                      <span style={{ fontSize: '0.6rem', color: textMuted }}>Phase Config</span>
+                                      <span style={{ fontSize: '0.65rem', color: textPrimary, fontFamily: 'monospace' }}>
+                                        {JSON.stringify(job.phase_config || {})}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  {job.error_message && (
+                                    <div style={{ marginTop: '0.25rem', color: themeColors.error, fontSize: '0.65rem', background: themeColors.error + '11', padding: '0.25rem', borderRadius: '0.2rem', border: '1px solid ' + themeColors.error + '33' }}>
+                                      Error: {job.error_message}
+                                    </div>
+                                  )}
+                                  {job.validate_correct && Object.keys(job.validate_correct).length > 0 && (
+                                    <div style={{ marginTop: '0.25rem' }}>
+                                      <span style={{ fontSize: '0.6rem', color: textMuted, display: 'block', marginBottom: '0.1rem' }}>Validate/Correct:</span>
+                                      {Object.entries(job.validate_correct as Record<string, boolean>).map(([phase, isValid]) => (
+                                        <div key={phase} style={{ fontSize: '0.65rem', display: 'flex', gap: '0.5rem' }}>
+                                          <span style={{ color: textMuted }}>{phase}:</span>
+                                          <span style={{ color: isValid ? '#4caf50' : '#ff9800', fontWeight: '600' }}>{isValid ? '✓ validated' : '⚠ needs validate'}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                          </>
                         );
                       })}
                     </tbody>
